@@ -357,6 +357,16 @@ focused</strong>.</li>
 you normally would. By default the extension never presses Submit for
 you.</li>
 </ol>
+<h3 id="fill-a-range-old-days">Fill a range / old days</h3>
+<p>Use this card on the <strong>DTS</strong> tab to fill several days in one go (up to 62). For a single old day, set From and To to the same date.</p>
+<ol type="1">
+<li>Pick <strong>From</strong> and <strong>To</strong>. Weekends start unticked. <strong>Untick leaves and holidays</strong>, because they look the same as WFH.</li>
+<li>Type the messages for each day, one per time row. <strong>Copy these messages to all days</strong> repeats them. A blank message uses the comment from <strong>Time rows</strong>.</li>
+<li>Leave each day on <strong>Auto</strong> (office if the form shows an in or out-time, otherwise WFH), or force <strong>WFH</strong> / <strong>Office</strong>.</li>
+<li>Click <strong>Fill range</strong> and leave the browser open. The result appears under each day.</li>
+</ol>
+<p><strong>Old days</strong> that the normal form refuses are filled through today's draft, using the standard in/out-time: the extension adds one "DTS placeholder" entry for today, opens it from <strong>Draft DTS</strong>, deletes the entry, sets the old date and adds your rows. If you already have your own draft for today, it is left alone; submit it first.</p>
+<p>Days that already have a draft are skipped. With <strong>Review only</strong>, check the filled days in <strong>Draft DTS</strong> and submit them yourself.</p>
 <hr />
 <h2 id="-troubleshooting">🧰 Troubleshooting</h2>
 <table>
@@ -409,6 +419,8 @@ the <code>[GetDetails]</code> logs.</p>
 <pre><code>manifest.json     extension definition (Manifest V3)
 background.js     the automation: login, navigate, scrape, fill the DTS form
 popup.html/js     the popup UI (Out time + DTS tabs)
+dts-page.js       helpers for the DTS pages, used when filling a range
+dts-net.js        lets the fill continue as soon as the site has answered
 dts-common.js     shared DTS config, validation and time maths
 content.js        adds the &quot;Est. Out&quot; badge to the HRIS calendar page
 styles.css        badge styles

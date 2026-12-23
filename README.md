@@ -183,6 +183,32 @@ Each row has a **From**, a **To**, a **Profile** and a **Comment**.
 4. A notification tells you how many entries were added.
 5. **Check the entries** in the DTS tab, then submit as you normally would. By default the extension never presses Submit for you.
 
+### Fill a range / old days
+
+Use this card on the **DTS** tab to fill several days in one go (up to 62). For a single old day, set From and To to the same date.
+
+1. Pick **From** and **To**. Every day gets its own card; weekends start unticked. **Untick leaves and holidays**, because they look the same as WFH.
+2. Type the messages for each day, one per time row. **Copy these messages to all days** repeats them. A blank message uses the comment from **Time rows**.
+3. Leave each day on **Auto**, or force **WFH** / **Office**.
+4. Click **Fill range** and leave the browser open. The result appears under each day. **Stop after this day** ends the run early.
+
+**How Auto decides**
+
+| The form shows | The day is filled as |
+|---|---|
+| An in-time or out-time | Office. A missing one is estimated from the standard times. |
+| Neither | WFH, using your Time rows |
+| Filled through today's draft | Office, using the standard in/out-time |
+
+In **Office** mode your Time rows are used for office days. If they don't fit the day, or you are in WFH mode, the
+in-time to out-time span is split automatically into rows of at most *Max hours / row*, with a 30-minute break after the first.
+
+**Old days** that the normal form refuses are filled through today's draft: the extension adds one "DTS placeholder"
+entry for today, opens it from **Draft DTS**, deletes the entry, sets the old date and adds your rows.
+If you already have your own draft for today, it is left alone and the old day is reported as failed; submit that draft first.
+
+Days that already have a draft are skipped. With **Review only**, check the filled days in **Draft DTS** and submit them yourself.
+
 ---
 
 ## 🧰 Troubleshooting
@@ -195,6 +221,7 @@ Each row has a **From**, a **To**, a **Profile** and a **Comment**.
 | "No punch found for today yet" | You haven't punched in yet, or HRIS hasn't updated. |
 | DTS error about a missing in-time/out-time | You used *System in-time/out-time* but the form has none for that date. Use a custom time. |
 | "No … option found for Project/Module…" | Fix the **profile** text so it matches an option in the dropdown. |
+| Range stopped, "DTS placeholder" may be left | Open **Draft DTS**, delete that entry for today, then run the range again. |
 | Nothing happens after an update | Reload the extension (⟳ on its card) and reopen the popup. |
 
 Want to see what it's doing? On the extensions page click **service worker** under *Inspect views*
@@ -208,6 +235,8 @@ and watch the `[GetDetails]` logs.
 manifest.json     extension definition (Manifest V3)
 background.js     the automation: login, navigate, scrape, fill the DTS form
 popup.html/js     the popup UI (Out time + DTS tabs)
+dts-page.js       helpers for the DTS pages, used when filling a range
+dts-net.js        lets the fill continue as soon as the site has answered
 dts-common.js     shared DTS config, validation and time maths
 content.js        adds the "Est. Out" badge to the HRIS calendar page
 styles.css        badge styles

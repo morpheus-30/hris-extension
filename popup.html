@@ -407,6 +407,80 @@
       color: var(--bad);
     }
 
+    /* ---------- range of days ---------- */
+    .day {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--bg);
+    }
+
+    .day .head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .day .head label {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin: 0;
+      color: var(--text);
+    }
+
+    .day .head select {
+      width: auto;
+      padding: 4px 6px;
+      font-size: 12px;
+    }
+
+    .day .msg {
+      margin-top: 6px;
+    }
+
+    .day .copy {
+      margin-top: 6px;
+      padding: 2px 0;
+      border: 0;
+      background: transparent;
+      color: var(--accent);
+      font-size: 11px;
+    }
+
+    .day.off .msg,
+    .day.off .copy,
+    .day.off .head select {
+      display: none;
+    }
+
+    .day .outcome {
+      margin-top: 6px;
+      font-size: 11px;
+      overflow-wrap: anywhere;
+    }
+
+    .good {
+      color: var(--good);
+    }
+
+    .bad {
+      color: var(--bad);
+    }
+
+    .warn {
+      color: var(--warn);
+    }
+
+    #rangeErrors {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--bad);
+    }
+
+    #fillRangeBtn,
     #fillDtsBtn {
       width: 100%;
       margin-top: 10px;
@@ -577,13 +651,53 @@
     </details>
 
     <details class="card" open data-key="dts-run">
-      <summary>Run</summary>
+      <summary>Run one day</summary>
       <button id="fillDtsBtn" class="primary">Fill DTS</button>
       <div id="dtsResult"></div>
       <div class="note">
         Logs in, opens IT Services &rarr; DTS, adds the rows and leaves the
         tab open for you to review. It only presses Submit if you pick that above.
       </div>
+    </details>
+
+    <details class="card" open data-key="dts-range">
+      <summary>Fill a range / old days</summary>
+      <div class="grid2">
+        <div>
+          <label for="rangeFrom">From</label>
+          <input type="date" id="rangeFrom" />
+        </div>
+        <div>
+          <label for="rangeTo">To</label>
+          <input type="date" id="rangeTo" />
+        </div>
+        <div>
+          <label for="rangeStdIn">Standard in-time</label>
+          <input type="time" id="rangeStdIn" />
+        </div>
+        <div>
+          <label for="rangeStdOut">Standard out-time</label>
+          <input type="time" id="rangeStdOut" />
+        </div>
+      </div>
+
+      <label for="rangeOldMethod" style="margin-top:10px">Old days</label>
+      <select id="rangeOldMethod">
+        <option value="auto">Normal form, then today's draft if refused</option>
+        <option value="draft">Always go through today's draft</option>
+        <option value="direct">Normal form only</option>
+      </select>
+      <div class="note">
+        Auto = office if the form shows an in or out-time, otherwise WFH. Days filled through
+        today's draft show no times, so they count as standard office days. A leave or holiday
+        looks like WFH, so untick those. Blank messages use the comments from Time rows.
+      </div>
+
+      <div id="rangeDays"></div>
+      <div id="rangeErrors"></div>
+      <button id="fillRangeBtn" class="primary">Fill range</button>
+      <button id="stopRangeBtn" style="width:100%;margin-top:8px;display:none">Stop after this day</button>
+      <div id="rangeStatus" class="status"></div>
     </details>
   </div>
 

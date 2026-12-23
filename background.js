@@ -36,6 +36,7 @@ const NOTIFY_ERRORS = {
   hris_link_not_found: "Couldn't find the HRIS link after login.",
   it_services_link_not_found: "Couldn't find the IT Services link on the HRIS homepage.",
   no_punch_found: "No punch found for today yet.",
+  busy: "Another DTS fill is still running.",
 };
 
 async function notify(title, message) {
@@ -503,6 +504,9 @@ async function prepareDtsPage(dateLabel, needIn, needOut) {
     return el ? toMin(el.value) : null;
   };
 
+  // Wait for the page's AJAX calls (dts-net.js); a fixed pause if that isn't loaded
+  const settle = (minMs, fixedMs) => (window.__dtsNet ? window.__dtsNet.settle(minMs) : sleep(fixedMs));
+
   const dateField = document.getElementById("resultModel.applyDate");
   if (!dateField) return { ok: false, error: "DTS form not found on this page." };
   if (dateLabel) {
@@ -511,6 +515,7 @@ async function prepareDtsPage(dateLabel, needIn, needOut) {
     const d = new Date();
     dateField.value = `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}/${d.getFullYear()}`;
   }
+  const callsBefore = window.__dtsNet?.started;
   try {
     if (typeof window.searchDtsInTimeOutTime === "function") window.searchDtsInTimeOutTime(dateField);
   } catch (e) {
@@ -518,10 +523,12 @@ async function prepareDtsPage(dateLabel, needIn, needOut) {
   }
 
   // Give the lookup time to answer (the in-time is what the original script waited for)
-  await sleep(2500);
+  await settle(400, 2500);
+  // Once the site has answered, blank means blank. Otherwise keep looking for a while.
+  const answered = window.__dtsNet && window.__dtsNet.started > callsBefore && !window.__dtsNet.busy();
   const start = Date.now();
   while (
-    Date.now() - start < 8000 &&
+    Date.now() - start < (answered ? 600 : 10000) &&
     ((needIn && read("resultModel.inTime") === null) || (needOut && read("resultModel.outTime") === null))
   ) {
     await sleep(200);
@@ -532,6 +539,8 @@ async function prepareDtsPage(dateLabel, needIn, needOut) {
 // ---- Injected into the DTS tab (world: MAIN). Must be self-contained. ----
 async function fillDtsInPage(cfg) {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Wait for the page's AJAX calls (dts-net.js); a fixed pause if that isn't loaded
+  const settle = (minMs, fixedMs) => (window.__dtsNet ? window.__dtsNet.settle(minMs) : sleep(fixedMs));
   const matches = (text, needle) => (text || "").toLowerCase().includes(needle.toLowerCase());
   const trigger = (el) => el.dispatchEvent(new Event("change", { bubbles: true }));
   const call = (name, ...args) => {
@@ -567,7 +576,7 @@ async function fillDtsInPage(cfg) {
     trigger(sel);
     // A trailing ":" means "call with no arguments" (as the original script did)
     hooks.forEach((name) => (name.endsWith(":") ? call(name.slice(0, -1)) : call(name, sel)));
-    await sleep(1500); // let dependent dropdowns load via AJAX
+    await settle(300, 1500); // let dependent dropdowns load via AJAX
   }
 
   function findStatusRadio(status) {
@@ -606,14 +615,19 @@ async function fillDtsInPage(cfg) {
     return f === to12h(fromMin) && t === to12h(toMin);
   };
 
+  // Only while filling a range (dts-page.js loaded): make sure each entry really shows up.
+  const ext = cfg.verify ? window.__dtsExt : null;
+  let added = 0;
+  let refused = false; // the site itself turned the first entry down
+  let uncertain = false; // Add Entry was pressed but nothing confirms or denies it
+  let confirmed = true; // false if the entries table couldn't be read
   try {
-    let added = 0;
     for (const row of cfg.rows) {
       const fromMin = row.fromMin;
       const toMin = row.toMin;
 
       setTimes(fromMin, toMin);
-      await sleep(1000); // same breathing room the original console script had
+      await settle(300, 1000);
       await pick("resultModel.project", row.profile.project, "Project", [
         "setHiddentoBlank:", "searchModuleMapAjax", "searchActivityTypeMapAjax", "setProject",
       ]);
@@ -638,7 +652,7 @@ async function fillDtsInPage(cfg) {
         console.warn("[DTS fill] time fields were changed by the page, re-setting them");
         setTimes(fromMin, toMin, false);
       }
-      await sleep(1000);
+      await settle(300, 1000);
       if (!timesIntact(fromMin, toMin)) {
         const f = document.getElementById("timepicker1").value;
         const t = document.getElementById("timepicker2").value;
@@ -647,11 +661,23 @@ async function fillDtsInPage(cfg) {
 
       const addBtn = document.getElementById("addEntry");
       if (!addBtn || addBtn.style.display === "none") {
+        refused = added === 0;
         throw new Error(`Add Entry button not available for row ${added + 1}.`);
       }
+      const before = ext ? ext.entryCount() : null;
+      if (ext) ext.takeMessages(); // forget anything said before this entry
       addBtn.click();
+      await settle(800, 3000); // let the entry be added and the form reset
+      // A message from the site usually means "no", so don't wait as long then
+      const shown = () => ext.entryCount() > before;
+      if (ext && before !== null && !(await waitFor(shown, 1000)) && (ext.hasMessages() || !(await waitFor(shown, 5000)))) {
+        const said = ext.takeMessages().join(" ");
+        uncertain = !said || /success/i.test(said);
+        refused = added === 0 && !uncertain;
+        throw new Error(said ? `The site said: "${said}"` : `Row ${added + 1} didn't show up after Add Entry.`);
+      }
+      if (before === null) confirmed = false;
       added++;
-      await sleep(3000); // let the entry be added and the form reset
     }
 
     // Optional: press the form's Submit button (off unless chosen in the popup)
@@ -676,9 +702,9 @@ async function fillDtsInPage(cfg) {
       }
       return { ok: true, added, submitted: label };
     }
-    return { ok: true, added };
+    return { ok: true, added, confirmed };
   } catch (e) {
-    return { ok: false, error: e?.message || String(e) };
+    return { ok: false, error: e?.message || String(e), added, refused, uncertain };
   }
 }
 
@@ -702,6 +728,76 @@ async function findDtsTab(candidateIds, beforeIds, timeoutMs = 20000) {
   throw new Error("Timed out waiting for the DTS form to open.");
 }
 
+// Logs in and opens the DTS form in a focused tab. `tabs` collects the tab ids as they
+// open ({ home, it, dts }) so the caller can clean up even after a failure.
+async function openDtsForm(credentials, tabs) {
+  tabs.home = (await chrome.tabs.create({ url: HOMEPAGE_URL, active: false })).id;
+  await waitForTabComplete(tabs.home);
+
+  // Logging in reloads the page, which can remove the script's frame before it answers
+  const frameGone = (value) => (e) => {
+    if (!/frame .*removed/i.test(e?.message || "")) throw e;
+    log("openDtsForm: page reloaded mid-step");
+    return [{ result: value }];
+  };
+  const [loginRun] = await chrome.scripting.executeScript({
+    target: { tabId: tabs.home },
+    func: performLogin,
+    args: [credentials.userId, credentials.password],
+  }).catch(frameGone({ ok: true }));
+  if (!loginRun?.result?.ok) return { ok: false, error: "login_form_not_found" };
+  await waitForTabComplete(tabs.home);
+
+  // Step 1: "IT Services" link -> new hrisyna tab
+  for (let attempt = 1; attempt <= 3 && !tabs.it; attempt++) {
+    const newTabPromise = waitForNewHrisTab();
+    newTabPromise.catch(() => {});
+    const [click] = await chrome.scripting.executeScript({
+      target: { tabId: tabs.home },
+      func: clickHomepageLinkByText,
+      args: ["IT SERVICE"],
+    }).catch(frameGone({ ok: false }));
+    log("openDtsForm: IT Services click =", click?.result);
+    if (click?.result?.ok) {
+      tabs.it = await newTabPromise;
+    } else if (attempt === 3) {
+      return { ok: false, error: "it_services_link_not_found" };
+    } else {
+      await new Promise((r) => setTimeout(r, 500));
+      await waitForTabComplete(tabs.home);
+    }
+  }
+  await chrome.tabs.update(tabs.it, { active: false }).catch(() => {});
+  await waitForTabComplete(tabs.it);
+
+  // Step 2: the clock icon -> DTS form (same tab or a new one)
+  const before = new Set((await chrome.tabs.query({})).map((t) => t.id));
+  const [dtsClick] = await chrome.scripting.executeScript({
+    target: { tabId: tabs.it },
+    func: clickDtsLink,
+    args: [DTS_LINK_SELECTOR],
+  });
+  log("openDtsForm: DTS link click =", dtsClick?.result);
+  if (!dtsClick?.result?.ok) {
+    // Fall back to navigating straight to the module switch URL
+    const itTab = await chrome.tabs.get(tabs.it);
+    const origin = new URL(itTab.url).origin;
+    await chrome.tabs.update(tabs.it, { url: origin + "/smsexternal/changeModule?moduleCd=901" });
+  }
+
+  tabs.dts = await findDtsTab([tabs.it], before);
+  log("openDtsForm: DTS tab =", tabs.dts);
+  await chrome.tabs.update(tabs.dts, { active: true });
+  await new Promise((r) => setTimeout(r, 1000));
+  return { ok: true };
+}
+
+// The DTS tab itself always stays open: the user may want to see it, even on failure.
+function closeHelperTabs(tabs) {
+  if (tabs.home) chrome.tabs.remove(tabs.home).catch(() => {});
+  if (tabs.it && tabs.it !== tabs.dts) chrome.tabs.remove(tabs.it).catch(() => {});
+}
+
 async function runFillDts() {
   log("runFillDts: starting");
 
@@ -719,67 +815,16 @@ async function runFillDts() {
   // worker's idle timer, so ping an extension API while we work.
   const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000);
 
-  let homeTab;
-  let itTabId;
-  let dtsTabId;
-  let keepDtsTab = false;
+  const tabs = {};
   try {
-    homeTab = await chrome.tabs.create({ url: HOMEPAGE_URL, active: false });
-    await waitForTabComplete(homeTab.id);
+    const opened = await openDtsForm(credentials, tabs);
+    if (!opened.ok) return opened;
 
-    const [loginRun] = await chrome.scripting.executeScript({
-      target: { tabId: homeTab.id },
-      func: performLogin,
-      args: [credentials.userId, credentials.password],
-    });
-    if (!loginRun?.result?.ok) return { ok: false, error: "login_form_not_found" };
-    await waitForTabComplete(homeTab.id);
-
-    // Step 1: "IT Services" link -> new hrisyna tab
-    for (let attempt = 1; attempt <= 2 && !itTabId; attempt++) {
-      const newTabPromise = waitForNewHrisTab();
-      newTabPromise.catch(() => {});
-      const [click] = await chrome.scripting.executeScript({
-        target: { tabId: homeTab.id },
-        func: clickHomepageLinkByText,
-        args: ["IT SERVICE"],
-      });
-      log("runFillDts: IT Services click =", click?.result);
-      if (click?.result?.ok) {
-        itTabId = await newTabPromise;
-      } else if (attempt === 2) {
-        return { ok: false, error: "it_services_link_not_found" };
-      } else {
-        await new Promise((r) => setTimeout(r, 500));
-      }
-    }
-    await chrome.tabs.update(itTabId, { active: false }).catch(() => {});
-    await waitForTabComplete(itTabId);
-
-    // Step 2: the clock icon -> DTS form (same tab or a new one)
-    const before = new Set((await chrome.tabs.query({})).map((t) => t.id));
-    const [dtsClick] = await chrome.scripting.executeScript({
-      target: { tabId: itTabId },
-      func: clickDtsLink,
-      args: [DTS_LINK_SELECTOR],
-    });
-    log("runFillDts: DTS link click =", dtsClick?.result);
-    if (!dtsClick?.result?.ok) {
-      // Fall back to navigating straight to the module switch URL
-      const itTab = await chrome.tabs.get(itTabId);
-      const origin = new URL(itTab.url).origin;
-      await chrome.tabs.update(itTabId, { url: origin + "/smsexternal/changeModule?moduleCd=901" });
-    }
-
-    dtsTabId = await findDtsTab([itTabId], before);
-    log("runFillDts: DTS tab =", dtsTabId);
-    keepDtsTab = true; // from here on the user may want to see the tab, even on failure
-    await chrome.tabs.update(dtsTabId, { active: true });
-    await new Promise((r) => setTimeout(r, 1000));
+    await chrome.scripting.executeScript({ target: { tabId: tabs.dts }, world: "MAIN", files: ["dts-net.js"] });
 
     // Set the date and read the system in/out time the form loads for it
     const [prepRun] = await chrome.scripting.executeScript({
-      target: { tabId: dtsTabId },
+      target: { tabId: tabs.dts },
       world: "MAIN",
       func: prepareDtsPage,
       args: [dtsDateLabel(cfg.date), needs.inTime, needs.outTime],
@@ -796,7 +841,7 @@ async function runFillDts() {
     if (resolved.errors.length) return { ok: false, error: "invalid_config", detail: resolved.errors.join(" ") };
 
     const [fillRun] = await chrome.scripting.executeScript({
-      target: { tabId: dtsTabId },
+      target: { tabId: tabs.dts },
       world: "MAIN",
       func: fillDtsInPage,
       args: [
@@ -813,10 +858,337 @@ async function runFillDts() {
     return { ok: false, error: e?.message || String(e) };
   } finally {
     clearInterval(keepAlive);
-    if (homeTab?.id) chrome.tabs.remove(homeTab.id).catch(() => {});
-    if (itTabId && itTabId !== dtsTabId) chrome.tabs.remove(itTabId).catch(() => {});
-    if (dtsTabId && !keepDtsTab) chrome.tabs.remove(dtsTabId).catch(() => {});
+    closeHelperTabs(tabs);
   }
+}
+
+// =====================================================================
+// Filling a range of days
+//   Normal days: open a fresh form, set the date, let dtsPlanDay() decide WFH/office
+//   from the in/out-time the form shows, add the rows (the site keeps them as a draft).
+//   Old days the normal form refuses go through today's draft instead:
+//     add one placeholder entry for today -> Draft DTS -> open today's draft ->
+//     delete the placeholder -> set the old date -> add the rows.
+// =====================================================================
+
+const DTS_PLACEHOLDER = "DTS placeholder";
+const dtsRange = { busy: false, stop: false };
+
+const dtsSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Calls one of the helpers in dts-page.js. Undefined if the page went away meanwhile.
+async function dtsPage(tabId, method, ...args) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", files: ["dts-net.js", "dts-page.js"] });
+    const [r] = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: (m, a) => window.__dtsExt[m](...a),
+      args: [method, args],
+    });
+    return r?.result ?? undefined;
+  } catch (e) {
+    log(`dtsPage: ${method} failed:`, e?.message || e);
+    return undefined;
+  }
+}
+
+function dtsPageKind() {
+  return {
+    ready: document.readyState === "complete",
+    stale: document.documentElement.dataset.dtsStale === "1",
+    form: Boolean(document.getElementById("resultModel.applyDate") && document.getElementById("addEntry")),
+  };
+}
+
+// Waits until the tab shows the entry form (or, with form=false, a page without it).
+async function waitForDtsPage(tabId, form, timeoutMs, allowStale = false) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const [r] = await chrome.scripting.executeScript({ target: { tabId }, func: dtsPageKind });
+      const k = r?.result;
+      if (k?.ready && k.form === form && (allowStale || !k.stale)) return true;
+    } catch (e) {
+      // mid-navigation
+    }
+    await dtsSleep(150);
+  }
+  return false;
+}
+
+async function openNewDts(run) {
+  if ((await dtsPage(run.tabId, "clickMenu", "Create DTS")) && (await waitForDtsPage(run.tabId, true, 15000))) {
+    await dtsPage(run.tabId, "settle", 400);
+    return;
+  }
+  await chrome.tabs.update(run.tabId, { url: run.formUrl });
+  await dtsSleep(500);
+  if (!(await waitForDtsPage(run.tabId, true, 20000))) throw new Error("Couldn't open a new DTS form.");
+  await dtsPage(run.tabId, "settle", 400);
+}
+
+async function openDraftList(run) {
+  if (!(await dtsPage(run.tabId, "clickMenu", "Draft DTS"))) throw new Error('The "Draft DTS" link wasn\'t found.');
+  // allowStale: the menu may swap the content without loading a new page
+  if (!(await waitForDtsPage(run.tabId, false, 8000)) && !(await waitForDtsPage(run.tabId, false, 7000, true))) {
+    throw new Error("The Draft DTS page didn't open.");
+  }
+}
+
+// Opens the draft for a date from the Draft DTS list, trying link, click, then double-click.
+async function openDraftFor(run, iso) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = new Set((await chrome.tabs.query({})).map((t) => t.id));
+    const res = await dtsPage(run.tabId, "openDraft", iso, attempt);
+    if (res && !res.ok) return false;
+    if (await waitForDtsPage(run.tabId, true, 7000, true)) return true;
+    const opened = (await chrome.tabs.query({})).find((t) => !before.has(t.id) && (t.url || "").includes("hrisyna.yamaha-motor.in"));
+    if (opened && (await waitForDtsPage(opened.id, true, 10000))) {
+      chrome.tabs.remove(run.tabId).catch(() => {});
+      run.tabId = opened.id;
+      return true;
+    }
+  }
+  return false;
+}
+
+async function prepareRangeDay(run, iso, needTimes) {
+  await dtsPage(run.tabId, "takeMessages"); // also makes sure alerts can't block the page
+  const [r] = await chrome.scripting.executeScript({
+    target: { tabId: run.tabId },
+    world: "MAIN",
+    func: prepareDtsPage,
+    args: [dtsDateLabel(iso), needTimes, needTimes],
+  });
+  if (!r?.result?.ok) throw new Error(r?.result?.error || "Couldn't prepare the DTS form.");
+  // The page may have cleared or replaced a date it doesn't allow
+  return { ...r.result, dateKept: (await dtsPage(run.tabId, "formDate")) === iso };
+}
+
+async function addRangeRows(run, rows) {
+  const [r] = await chrome.scripting.executeScript({
+    target: { tabId: run.tabId },
+    world: "MAIN",
+    func: fillDtsInPage,
+    args: [{ submitAction: "none", verify: true, rows }],
+  });
+  return r?.result || { ok: false, added: 0, uncertain: true, error: "The page changed while the rows were being added." };
+}
+
+async function submitRangeDay(run) {
+  const res = await dtsPage(run.tabId, "submitForm");
+  if (!res?.ok) return "no Submit button found, left as a draft";
+  await dtsSleep(1500);
+  await dtsPage(run.tabId, "acceptHtmlDialog");
+  await dtsSleep(2500);
+  const said = (await dtsPage(run.tabId, "takeMessages")) || [];
+  return said.length ? `pressed ${res.label}, the site said: "${said.join(" ")}"` : `pressed ${res.label}`;
+}
+
+// Leaves the tab on today's draft, emptied. Throws with .stop = true when a placeholder may have
+// been left behind (going on could mix it up with real entries), or with .blocked = true when
+// today's draft is the user's own.
+async function openEmptyDraft(run) {
+  const today = dtsTodayIso();
+  // The list was read when the run began, and this run doesn't leave a draft for today behind
+  let dates = run.drafts;
+  if (!dates) {
+    await openDraftList(run);
+    dates = await dtsPage(run.tabId, "draftDates");
+  }
+  if (!dates) throw new Error("The Draft DTS list couldn't be read.");
+
+  // A draft for today is only touched if it's a placeholder from an earlier, interrupted run
+  // (deletePlaceholder checks that).
+  const existing = dates.includes(today);
+  if (!existing) {
+    await openNewDts(run);
+    const prep = await prepareRangeDay(run, today, true);
+    if (!prep.dateKept) throw new Error("The form didn't accept today's date for the placeholder.");
+    if ((await dtsPage(run.tabId, "entryCount")) > 0) throw new Error("Today's DTS already has entries, so it can't be used for an old date.");
+    const from = Number.isFinite(prep.inMin) ? prep.inMin : dtsToMin(run.range.stdIn);
+    const fill = await addRangeRows(run, [
+      { fromMin: from, toMin: Math.min(1439, from + 30), comment: DTS_PLACEHOLDER, profile: dtsProfileFor(run.cfg, {}) },
+    ]);
+    if (!fill.ok && !fill.uncertain) throw new Error(`Couldn't add the placeholder for today. ${fill.error}`);
+  }
+
+  const stranded = (why) => {
+    const e = new Error(
+      existing
+        ? `Today already has a draft and it couldn't be reused: ${why}. Submit or delete it first.`
+        : `${why}. A "${DTS_PLACEHOLDER}" entry for today may be left in Draft DTS; please delete it.`
+    );
+    e.blocked = true; // no point trying the next old day
+    e.stop = !existing; // we may have left a placeholder behind
+    return e;
+  };
+  try {
+    if (existing) {
+      await openDraftList(run);
+      await dtsPage(run.tabId, "draftDates"); // waits for the rows
+    } else {
+      await openDraftList(run);
+      dates = await dtsPage(run.tabId, "draftDates");
+      if (!dates?.includes(today)) throw new Error("today's draft didn't show up in Draft DTS");
+    }
+    if (!(await openDraftFor(run, today))) throw new Error("today's draft couldn't be opened");
+    await dtsPage(run.tabId, "settle", 400);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await dtsPage(run.tabId, "deletePlaceholder", today, DTS_PLACEHOLDER, attempt);
+      if (res && !res.ok) throw new Error(res.error);
+      const start = Date.now();
+      while (Date.now() - start < 8000) {
+        if ((await waitForDtsPage(run.tabId, true, 1000, true)) && (await dtsPage(run.tabId, "entryCount")) === 0) return;
+        await dtsSleep(200);
+      }
+    }
+    throw new Error("the placeholder entry couldn't be deleted");
+  } catch (e) {
+    throw stranded(e?.message || String(e));
+  }
+}
+
+const dtsAddedText = (n) => `${n} entr${n === 1 ? "y" : "ies"}`;
+
+// Fills one day. Returns { state: "done" | "skipped" | "failed", message, kind?, stop? }
+async function fillRangeDay(run, iso) {
+  const { cfg, range } = run;
+  const isOld = iso < dtsTodayIso();
+  let sys = { inMin: null, outMin: null };
+  // Once the site has refused a day for its date, older days would be refused too
+  const viaDraft = isOld && (range.oldMethod === "draft" || (range.oldMethod === "auto" && iso < run.refusedDate));
+  let why = "";
+
+  if (run.drafts?.includes(iso)) return { state: "skipped", message: "already has a draft" };
+
+  const fill = async (plan) => {
+    const res = await addRangeRows(run, plan.rows);
+    if (res.ok) {
+      if (!res.confirmed) {
+        return { state: "failed", kind: plan.kind, message: "Rows were entered, but the entries table couldn't be read to confirm them. Please check this day in DTS." };
+      }
+      const parts = [dtsAddedText(res.added), ...plan.notes];
+      if (cfg.submitAction === "submit") parts.push(await submitRangeDay(run));
+      return { state: "done", kind: plan.kind, message: parts.join("; ") };
+    }
+    const partly = res.added ? ` ${dtsAddedText(res.added)} already added, please finish this day by hand.` : "";
+    return { state: "failed", kind: plan.kind, message: res.error + partly, refused: res.refused };
+  };
+
+  if (!viaDraft) {
+    await openNewDts(run);
+    const prep = await prepareRangeDay(run, iso, true);
+    sys = prep;
+    if (prep.dateKept) {
+      if ((await dtsPage(run.tabId, "entryCount")) > 0) return { state: "skipped", message: "already has entries" };
+      const res = await fill(dtsPlanDay(cfg, range, iso, prep));
+      const exists = /already|exist|duplicate/i.test(res.message);
+      if (res.state === "done" || !res.refused || exists || !isOld || range.oldMethod !== "auto") return res;
+      why = res.message;
+      if (/\b(date|days?)\b/i.test(why)) run.refusedDate = iso;
+    } else {
+      why = "The form didn't accept this date.";
+      if (!isOld || range.oldMethod !== "auto") return { state: "failed", message: why };
+      run.refusedDate = iso;
+    }
+    log("fillRangeDay: normal form refused", iso, why);
+  }
+
+  // Old-date method. In/out-times the draft form shows would be today's, so only use what the
+  // normal form showed for this date (if anything).
+  if (run.draftBlocked) return { state: "failed", message: run.draftBlocked };
+  try {
+    await openEmptyDraft(run);
+  } catch (e) {
+    if (e.blocked) run.draftBlocked = e.message;
+    return { state: "failed", message: [why, e.message].filter(Boolean).join(" "), stop: Boolean(e.stop) };
+  }
+  const prep = await prepareRangeDay(run, iso, false);
+  if (!prep.dateKept) {
+    return { state: "failed", stop: true, message: "The draft didn't accept this date. An empty draft for today may be left in Draft DTS." };
+  }
+  const res = await fill(dtsPlanDay(cfg, range, iso, { inMin: sys.inMin, outMin: sys.outMin, viaDraft: true }));
+  if (res.state === "done") {
+    res.message += "; via today's draft";
+    run.drafts = run.drafts?.filter((d) => d !== dtsTodayIso()); // a reused placeholder is gone now
+  }
+  else res.stop = true; // today's draft is in an unknown state
+  return res;
+}
+
+async function runFillRange() {
+  const state = { status: "running", startedAt: new Date().toISOString(), beat: Date.now(), days: [] };
+  const save = () => chrome.storage.local.set({ dtsRangeRun: { ...state, beat: Date.now() } });
+  // Same keep-alive as runFillDts; also tells the popup this run is still alive.
+  const keepAlive = setInterval(save, 15000);
+  const tabs = {};
+  const run = {};
+  try {
+    const { credentials, dtsConfig, dtsRange: savedRange } = await chrome.storage.local.get(["credentials", "dtsConfig", "dtsRange"]);
+    run.cfg = dtsNormalizeConfig(dtsConfig);
+    run.range = dtsNormalizeRange(savedRange);
+    const problems = [...dtsValidate(run.cfg), ...dtsValidateRange(run.range)];
+    if (problems.length) throw new Error(problems.join(" "));
+    // Newest first, so one refused date tells us about all older ones. Today comes last,
+    // because the old-date method borrows its draft.
+    const today = dtsTodayIso();
+    const dates = dtsSelectedDates(run.range).reverse();
+    state.days = [...dates.filter((d) => d !== today), ...dates.filter((d) => d === today)].map((iso) => ({ iso, state: "waiting", message: "" }));
+    await save();
+    if (!credentials?.userId || !credentials?.password) throw new Error(NOTIFY_ERRORS.missing_credentials);
+
+    const opened = await openDtsForm(credentials, tabs);
+    if (!opened.ok) throw new Error(NOTIFY_ERRORS[opened.error] || opened.error);
+    run.tabId = tabs.dts;
+    run.formUrl = (await chrome.tabs.get(run.tabId)).url;
+
+    // Days that already have a draft are skipped, so a range can safely be run again
+    try {
+      await openDraftList(run);
+      run.drafts = await dtsPage(run.tabId, "draftDates");
+    } catch (e) {
+      log("runFillRange: draft check failed:", e?.message || e);
+    }
+    if (!run.drafts) state.note = "Couldn't read the Draft DTS list, so days that already have a draft weren't detected.";
+
+    for (const day of state.days) {
+      if (dtsRange.stop) {
+        state.note = "Stopped.";
+        break;
+      }
+      day.state = "running";
+      await save();
+      let res;
+      try {
+        res = await fillRangeDay(run, day.iso);
+      } catch (e) {
+        res = { state: "failed", message: e?.message || String(e) };
+      }
+      log("runFillRange:", day.iso, res);
+      Object.assign(day, { state: res.state, message: res.message, kind: res.kind });
+      await save();
+      if (res.stop) {
+        state.note = "Stopped early so nothing gets mixed up with today's draft.";
+        break;
+      }
+    }
+  } catch (e) {
+    log("runFillRange: ERROR", e?.message || e);
+    state.error = e?.message || String(e);
+  } finally {
+    clearInterval(keepAlive);
+    closeHelperTabs(tabs);
+  }
+  state.status = "finished";
+  await save();
+  const count = (s) => state.days.filter((d) => d.state === s).length;
+  notify(
+    state.error ? "DTS range failed" : "DTS range finished",
+    state.error || `${count("done")} filled, ${count("skipped")} skipped, ${count("failed")} failed, ${count("waiting")} not started. Open the popup for details.`
+  );
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -838,7 +1210,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.action === "FILL_DTS") {
     log("onMessage: FILL_DTS received");
+    if (dtsRange.busy) {
+      sendResponse({ ok: false, error: "busy" });
+      return false;
+    }
+    dtsRange.busy = true;
     runFillDts()
+      .finally(() => (dtsRange.busy = false))
       .then(async (result) => {
         await chrome.storage.local.set({ dtsLastRun: { at: new Date().toISOString(), ...result } });
         notifyDts(result);
@@ -850,6 +1228,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse(result);
       });
     return true;
+  }
+  if (message?.action === "FILL_DTS_RANGE") {
+    // Answers straight away; progress is written to storage (dtsRangeRun) for the popup to follow.
+    if (dtsRange.busy) {
+      sendResponse({ ok: false, error: "busy" });
+      return false;
+    }
+    dtsRange.busy = true;
+    dtsRange.stop = false;
+    runFillRange().finally(() => (dtsRange.busy = false));
+    sendResponse({ ok: true, started: true });
+    return false;
+  }
+  if (message?.action === "STOP_DTS_RANGE") {
+    dtsRange.stop = true;
+    sendResponse({ ok: dtsRange.busy });
+    return false;
   }
   return false;
 });
