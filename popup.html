@@ -233,8 +233,12 @@
       margin-top: 10px;
     }
 
+    .row {
+      flex-wrap: wrap;
+    }
+
     .row button {
-      flex: 1;
+      flex: 1 1 40%;
     }
 
     .note {
@@ -401,12 +405,138 @@
       background: transparent;
     }
 
-    #dtsErrors {
+    [hidden],
+    .hide {
+      display: none !important;
+    }
+
+    #loginHint {
+      width: calc(100% - 32px);
+      margin: 12px 16px 0;
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      text-align: left;
+    }
+
+    .segments {
+      display: flex;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .segment {
+      flex: 1;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      background: transparent;
+      color: var(--muted);
+    }
+
+    .segment[aria-selected="true"] {
+      border-bottom-color: var(--accent);
+      color: var(--text);
+    }
+
+    #dtsMode {
+      margin-bottom: 10px;
+    }
+
+    #dtsAddRow,
+    #dtsReset,
+    #stopRangeBtn {
+      width: 100%;
+    }
+
+    #stopRangeBtn {
+      margin-top: 8px;
+    }
+
+    .dtsErrors:not(:empty) {
+      margin-bottom: 10px;
+    }
+
+    .dtsErrors {
       margin-top: 8px;
       font-size: 12px;
       color: var(--bad);
     }
 
+    /* ---------- range of days ---------- */
+    .day {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--bg);
+    }
+
+    .day .head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .day .head label {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin: 0;
+      color: var(--text);
+    }
+
+    .day .head select {
+      width: auto;
+      padding: 4px 6px;
+      font-size: 12px;
+    }
+
+    .day .msg {
+      margin-top: 6px;
+    }
+
+    .day .copy {
+      margin-top: 6px;
+      padding: 2px 0;
+      border: 0;
+      background: transparent;
+      color: var(--accent);
+      font-size: 11px;
+    }
+
+    .day.off .msg,
+    .day.off .copy,
+    .day.off .head select {
+      display: none;
+    }
+
+    .day .outcome {
+      margin-top: 6px;
+      font-size: 11px;
+      overflow-wrap: anywhere;
+    }
+
+    .good {
+      color: var(--good);
+    }
+
+    .bad {
+      color: var(--bad);
+    }
+
+    .warn {
+      color: var(--warn);
+    }
+
+    #rangeErrors {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--bad);
+    }
+
+    #fillRangeBtn,
     #fillDtsBtn {
       width: 100%;
       margin-top: 10px;
@@ -426,20 +556,21 @@
     <div class="title">Estimated Out Time</div>
     <div class="tabs" role="tablist">
       <button class="tab" role="tab" id="tabOut" data-panel="panelOut" aria-selected="true">Out time</button>
-      <button class="tab" role="tab" id="tabDts" data-panel="panelDts" aria-selected="false">DTS</button>
+      <button class="tab" role="tab" id="tabDts" data-panel="panelDts" aria-selected="false">Fill DTS</button>
+      <button class="tab" role="tab" id="tabSettings" data-panel="panelSettings" aria-selected="false">Settings</button>
     </div>
   </header>
 
+  <button id="loginHint" hidden>Add your HRIS login in Settings to get started ›</button>
+
   <!-- ================= OUT TIME ================= -->
   <div class="panel active" id="panelOut">
-    <details class="card" open data-key="out">
-      <summary>Today's out time</summary>
+    <div class="card">
       <button id="getDetailsBtn" class="primary">Get Details</button>
       <div id="result">No data fetched yet.</div>
-    </details>
+    </div>
 
-    <details class="card" open data-key="short">
-      <summary>Short leave</summary>
+    <div class="card">
       <div class="stepper-wrap">
         <div>
           <div class="what">Short leaves taken</div>
@@ -451,11 +582,86 @@
           <button id="increaseShortLeave" aria-label="More">+</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- ================= FILL DTS ================= -->
+  <div class="panel" id="panelDts">
+    <div class="segments" role="tablist" aria-label="What to fill">
+      <button class="segment" role="tab" id="segOne" data-view="one" aria-selected="true">One day</button>
+      <button class="segment" role="tab" id="segRange" data-view="range" aria-selected="false">Several / old days</button>
+    </div>
+
+    <div class="card" data-view="one">
+      <label for="dtsDate">Date (blank = today)</label>
+      <input type="date" id="dtsDate" />
+    </div>
+
+    <div class="card" data-view="range">
+      <div class="grid2">
+        <div>
+          <label for="rangeFrom">From</label>
+          <input type="date" id="rangeFrom" />
+        </div>
+        <div>
+          <label for="rangeTo">To</label>
+          <input type="date" id="rangeTo" />
+        </div>
+      </div>
+      <div class="note">Untick leaves and holidays. Auto works out office or WFH from your in/out-time.</div>
+      <div id="rangeDays"></div>
+      <div id="rangeErrors"></div>
+    </div>
+
+    <details class="card" open data-key="fill-rows">
+      <summary>Time rows</summary>
+      <select id="dtsMode" aria-label="Kind of day">
+        <option value="wfh">Work from home — fixed times</option>
+        <option value="office">Office — in/out-time &amp; durations</option>
+      </select>
+      <div id="dtsRows"></div>
+      <button id="dtsAddRow">+ Add row</button>
     </details>
 
-    <details class="card" data-key="settings">
-      <summary>Settings</summary>
+    <div class="card">
+      <div id="dtsErrors" class="dtsErrors"></div>
+      <label for="dtsSubmit">After adding the rows</label>
+      <select id="dtsSubmit">
+        <option value="none">Leave them for me to review</option>
+        <option value="submit">Press Submit for me</option>
+      </select>
+      <div data-view="one">
+        <button id="fillDtsBtn" class="primary">Fill DTS</button>
+        <div id="dtsResult"></div>
+      </div>
+      <div data-view="range">
+        <button id="fillRangeBtn" class="primary">Fill range</button>
+        <button id="stopRangeBtn" style="display:none">Stop after this day</button>
+        <div id="rangeStatus" class="status"></div>
+      </div>
+    </div>
+  </div>
 
+  <!-- ================= SETTINGS ================= -->
+  <div class="panel" id="panelSettings">
+    <details class="card" id="loginCard" open data-key="set-login">
+      <summary>HRIS login</summary>
+      <label for="userId">User Id</label>
+      <input type="text" id="userId" autocomplete="off" />
+      <label for="password">Password</label>
+      <input type="password" id="password" autocomplete="off" />
+      <div class="row">
+        <button id="saveCreds">Save</button>
+        <button id="clearCreds">Clear</button>
+      </div>
+      <div id="credStatus" class="status"></div>
+      <div class="note">
+        Kept unencrypted in this browser only, and used only to sign in to HRIS.
+      </div>
+    </details>
+
+    <details class="card" data-key="set-out">
+      <summary>Out time</summary>
       <h2>Required work duration</h2>
       <div class="inline">
         <input type="text" id="requiredHours" placeholder="08:30" aria-label="Required work duration (HH:MM)" />
@@ -469,65 +675,13 @@
         <button id="saveShortLeaveMinutes">Save</button>
       </div>
       <div id="shortLeaveStatus" class="status">&nbsp;</div>
-
-      <h2 style="margin-top:12px">Notifications</h2>
-      <label style="display:flex;align-items:center;gap:8px;margin:0;font-weight:500;color:var(--text)">
-        <input type="checkbox" id="notifyToggle" />
-        Show a notification when a fetch or DTS fill finishes
-      </label>
-
-      <h2 style="margin-top:12px">HRIS login</h2>
-      <label for="userId">User Id</label>
-      <input type="text" id="userId" autocomplete="off" />
-      <label for="password">Password</label>
-      <input type="password" id="password" autocomplete="off" />
-      <div class="row">
-        <button id="saveCreds">Save</button>
-        <button id="clearCreds">Clear</button>
-      </div>
-      <div id="credStatus" class="status"></div>
-      <div class="note">
-        Stored unencrypted in this browser's local extension storage — never
-        synced to your Google account or sent anywhere except the HRIS login
-        form itself. Also used by the DTS tab.
-      </div>
-    </details>
-  </div>
-
-  <!-- ================= DTS ================= -->
-  <div class="panel" id="panelDts">
-    <details class="card" open data-key="dts-config">
-      <summary>Config</summary>
-      <label for="dtsMode">Mode</label>
-      <select id="dtsMode">
-        <option value="wfh">Work from home — fixed times</option>
-        <option value="office">Office — in/out-time &amp; durations</option>
-      </select>
-
-      <div class="grid2" style="margin-top:10px">
-        <div>
-          <label for="dtsDate">Date (blank = today)</label>
-          <input type="date" id="dtsDate" />
-        </div>
-        <div>
-          <label for="dtsMaxHours">Max hours / row</label>
-          <input type="number" id="dtsMaxHours" min="0.5" step="0.5" />
-        </div>
-      </div>
-
-      <label for="dtsSubmit" style="margin-top:10px">After adding the rows</label>
-      <select id="dtsSubmit">
-        <option value="none">Review only — don't submit</option>
-        <option value="submit">Auto-click Submit (if the form has one)</option>
-      </select>
-
     </details>
 
-    <details class="card" open data-key="dts-profiles">
-      <summary>Profiles</summary>
+    <details class="card" data-key="set-profiles">
+      <summary>DTS profiles</summary>
       <div class="note" style="margin-top:0;margin-bottom:8px">
-        A profile is a set of dropdown choices. Each row below picks one; new rows use the ★ default.
-        Text matches option names by "contains", ignoring case.
+        A profile is a set of DTS dropdown choices. Part of an option's name is enough.
+        New rows use the ★ default.
       </div>
       <label for="dtsProfileSelect">Edit profile</label>
       <select id="dtsProfileSelect"></select>
@@ -563,28 +717,40 @@
         <option value="progress">Work In progress</option>
         <option value="complete">Completed</option>
       </select>
+      <div class="dtsErrors"></div>
     </details>
 
-    <details class="card" open data-key="dts-rows">
-      <summary>Time rows</summary>
-      <div id="dtsRows"></div>
-      <div class="row" style="margin-top:0">
-        <button id="dtsAddRow">+ Add row</button>
-        <button id="dtsSave">Save</button>
-        <button id="dtsReset">Reset</button>
+    <details class="card" data-key="set-dts">
+      <summary>DTS options</summary>
+      <label for="dtsMaxHours">Max hours per row</label>
+      <input type="number" id="dtsMaxHours" min="0.5" step="0.5" />
+      <div class="grid2" style="margin-top:10px">
+        <div>
+          <label for="rangeStdIn">Standard in-time</label>
+          <input type="time" id="rangeStdIn" />
+        </div>
+        <div>
+          <label for="rangeStdOut">Standard out-time</label>
+          <input type="time" id="rangeStdOut" />
+        </div>
       </div>
-      <div id="dtsErrors"></div>
+      <div class="note">Used for several / old days when HRIS shows no in or out-time.</div>
+      <label for="rangeOldMethod" style="margin-top:10px">Old days</label>
+      <select id="rangeOldMethod">
+        <option value="auto">Normal form, then today's draft if refused</option>
+        <option value="draft">Always go through today's draft</option>
+        <option value="direct">Normal form only</option>
+      </select>
+      <div class="dtsErrors"></div>
+      <button id="dtsReset" style="margin-top:12px">Reset rows, profiles and max hours</button>
     </details>
 
-    <details class="card" open data-key="dts-run">
-      <summary>Run</summary>
-      <button id="fillDtsBtn" class="primary">Fill DTS</button>
-      <div id="dtsResult"></div>
-      <div class="note">
-        Logs in, opens IT Services &rarr; DTS, adds the rows and leaves the
-        tab open for you to review. It only presses Submit if you pick that above.
-      </div>
-    </details>
+    <div class="card">
+      <label style="display:flex;align-items:center;gap:8px;margin:0;font-weight:500;color:var(--text)">
+        <input type="checkbox" id="notifyToggle" />
+        Notify me when a run finishes
+      </label>
+    </div>
   </div>
 
   <script src="dts-common.js"></script>

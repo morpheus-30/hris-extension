@@ -123,7 +123,7 @@ const getDetailsBtn = document.getElementById("getDetailsBtn");
 const resultDiv = document.getElementById("result");
 
 const ERROR_MESSAGES = {
-  missing_credentials: "Save your User Id and Password above first.",
+  missing_credentials: "Add your HRIS login in Settings first.",
   login_form_not_found: "Couldn't find the login form — the homepage may have changed.",
   no_punch_found: "No punch found for today yet.",
 };
@@ -224,10 +224,19 @@ const dtsResultEl = document.getElementById("dtsResult");
 const fillDtsBtn = document.getElementById("fillDtsBtn");
 
 const DTS_ERROR_MESSAGES = {
-  missing_credentials: "Save your User Id and Password above first.",
+  missing_credentials: "Add your HRIS login in Settings first.",
   login_form_not_found: "Couldn't find the login form — the homepage may have changed.",
   it_services_link_not_found: "Couldn't find the IT Services link on the HRIS homepage.",
+  busy: "Another DTS fill is still running.",
 };
+
+// The popup is always read fresh from disk, but the background part only updates on a reload.
+function runtimeErrorText() {
+  const text = chrome.runtime.lastError?.message;
+  return /port closed|receiving end/i.test(text || "")
+    ? "The extension was updated. Press ⟳ reload on its card in the browser's extensions page, then try again."
+    : text;
+}
 
 const DTS_FROM_OPTIONS = [
   ["time", "Custom time"],
@@ -297,7 +306,9 @@ function refreshDtsValidation() {
     dur.classList.toggle("bad", known && (d <= 0 || d > Math.round((cfg.maxHours || 0) * 60)));
   });
   const errors = dtsValidate(cfg);
-  dtsErrorsEl.textContent = errors.join(" ");
+  document.querySelectorAll(".dtsErrors").forEach((el) => (el.textContent = errors.join(" ")));
+  if (!errors.length) chrome.storage.local.set({ dtsConfig: cfg }); // saved as you type, once valid
+  refreshRangeRows(cfg.rows);
   return { cfg, errors };
 }
 
@@ -525,14 +536,8 @@ document.getElementById("dtsAddRow").addEventListener("click", () => {
   refreshDtsValidation();
 });
 
-document.getElementById("dtsSave").addEventListener("click", async () => {
-  const ok = await saveDtsConfig();
-  dtsResultEl.style.color = ok ? "var(--good)" : "var(--bad)";
-  dtsResultEl.textContent = ok ? "Config saved." : "Fix the errors above first.";
-  if (ok) setTimeout(() => (dtsResultEl.textContent = ""), 1500);
-});
-
 document.getElementById("dtsReset").addEventListener("click", () => {
+  if (!confirm("Reset your time rows, profiles and max hours to the defaults?")) return;
   renderDtsConfig(dtsNormalizeConfig(null));
   chrome.storage.local.remove("dtsConfig");
 });
@@ -555,7 +560,7 @@ fillDtsBtn.addEventListener("click", async () => {
     fillDtsBtn.textContent = "Fill DTS";
     if (chrome.runtime.lastError) {
       dtsResultEl.style.color = "var(--bad)";
-      dtsResultEl.textContent = chrome.runtime.lastError.message;
+      dtsResultEl.textContent = runtimeErrorText();
       return;
     }
     showDtsRun({ ...response, at: new Date().toISOString() });
@@ -569,11 +574,195 @@ chrome.storage.local.get({ dtsConfig: null, dtsLastRun: null }, ({ dtsConfig, dt
   showDtsRun(dtsLastRun);
 });
 
+// ---------- Range of days ----------
+// Saved on every change (the popup closes easily, and typed messages shouldn't be lost).
+
+const rangeEls = {
+  from: document.getElementById("rangeFrom"),
+  to: document.getElementById("rangeTo"),
+  stdIn: document.getElementById("rangeStdIn"),
+  stdOut: document.getElementById("rangeStdOut"),
+  oldMethod: document.getElementById("rangeOldMethod"),
+};
+const rangeDaysEl = document.getElementById("rangeDays");
+const rangeErrorsEl = document.getElementById("rangeErrors");
+const rangeStatusEl = document.getElementById("rangeStatus");
+const fillRangeBtn = document.getElementById("fillRangeBtn");
+const stopRangeBtn = document.getElementById("stopRangeBtn");
+const RANGE_STALE_MS = 60000; // the background run reports in every 15 s
+const rangeState = { range: null, templates: [], run: null };
+
+// Called whenever the time rows change: each day has one message box per time row.
+function refreshRangeRows(rows) {
+  const templates = rows.map((r) => r.comment || "");
+  const changed = JSON.stringify(templates) !== JSON.stringify(rangeState.templates);
+  rangeState.templates = templates;
+  if (changed && rangeState.range) renderRangeDays();
+}
+
+function saveRange() {
+  const errors = dtsValidateRange(rangeState.range);
+  rangeErrorsEl.textContent = rangeState.range.from || rangeState.range.to ? errors.join(" ") : "";
+  chrome.storage.local.set({ dtsRange: rangeState.range });
+  return errors;
+}
+
+function changeDay(iso, change) {
+  rangeState.range.days[iso] = { ...dtsDaySettings(rangeState.range, iso), ...change };
+  saveRange();
+}
+
+function renderRangeDays() {
+  const { range, templates } = rangeState;
+  rangeDaysEl.textContent = "";
+  const dates = dtsRangeDates(range.from, range.to);
+  if (dates.length > DTS_RANGE_MAX_DAYS) return;
+  dates.forEach((iso) => {
+    const day = dtsDaySettings(range, iso);
+    const el = document.createElement("div");
+    el.className = "day";
+    el.dataset.iso = iso;
+    el.classList.toggle("off", !day.on);
+
+    const on = dtsInput("checkbox", "on", "");
+    on.checked = day.on;
+    on.addEventListener("change", () => {
+      el.classList.toggle("off", !on.checked);
+      changeDay(iso, { on: on.checked });
+    });
+    const title = document.createElement("label");
+    title.append(on, new Date(iso + "T12:00:00").toLocaleDateString([], { weekday: "short", day: "2-digit", month: "short", year: "numeric" }));
+
+    const mode = dtsSelect("mode", [["auto", "Auto"], ["wfh", "WFH"], ["office", "Office"]], day.mode);
+    mode.title = "Auto looks at the in/out-time on the form";
+    mode.addEventListener("change", () => changeDay(iso, { mode: mode.value }));
+
+    const head = document.createElement("div");
+    head.className = "head";
+    head.append(title, mode);
+    el.append(head);
+
+    const messages = templates.map((text, i) => {
+      const input = dtsInput("text", "msg", day.comments[i], { placeholder: text || `Message for row ${i + 1}` });
+      input.setAttribute("aria-label", `Message for row ${i + 1}`);
+      input.addEventListener("input", () => {
+        changeDay(iso, { comments: messages.map((m) => m.value) });
+        showCopy();
+      });
+      el.append(input);
+      return input;
+    });
+
+    const copy = document.createElement("button");
+    copy.className = "copy";
+    copy.textContent = "Copy these messages to all days";
+    copy.addEventListener("click", () => {
+      const comments = messages.map((m) => m.value);
+      dates.forEach((d) => (range.days[d] = { ...dtsDaySettings(range, d), comments: [...comments] }));
+      saveRange();
+      renderRangeDays();
+    });
+    const showCopy = () => (copy.hidden = !messages.some((m) => m.value.trim()));
+    showCopy();
+    const outcome = document.createElement("div");
+    outcome.className = "outcome";
+    el.append(copy, outcome);
+    rangeDaysEl.append(el);
+  });
+  showRangeRun();
+}
+
+function showRangeRun() {
+  const run = rangeState.run;
+  const running = run?.status === "running" && Date.now() - run.beat < RANGE_STALE_MS;
+  fillRangeBtn.disabled = running;
+  fillRangeBtn.textContent = running ? "Filling… (keep this browser open)" : "Fill range";
+  stopRangeBtn.style.display = running ? "" : "none";
+  if (!run) return;
+
+  const words = { waiting: "Waiting", running: "Filling…", done: "Filled", skipped: "Skipped", failed: "Failed" };
+  const kinds = { wfh: " as WFH", office: " as office" };
+  const colors = { done: "good", skipped: "warn", failed: "bad" };
+  rangeDaysEl.querySelectorAll(".day").forEach((el) => {
+    const day = run.days.find((d) => d.iso === el.dataset.iso);
+    const outcome = el.querySelector(".outcome");
+    outcome.className = `outcome ${colors[day?.state] || ""}`;
+    outcome.textContent = !day || (!running && ["waiting", "running"].includes(day.state))
+      ? day ? "Not finished" : ""
+      : `${words[day.state]}${day.state === "done" ? kinds[day.kind] || "" : ""}${day.message ? `: ${day.message}` : ""}`;
+  });
+
+  const count = (s) => run.days.filter((d) => d.state === s).length;
+  const summary = `${count("done")} filled, ${count("skipped")} skipped, ${count("failed")} failed`;
+  const interrupted = run.status === "running" && !running;
+  rangeStatusEl.className = `status ${run.error || interrupted ? "bad" : count("failed") ? "warn" : ""}`;
+  rangeStatusEl.textContent = [
+    formatFetchedAt(run.startedAt) + " —",
+    run.error || (interrupted ? `The run was interrupted (${summary}). Check the DTS tab before running it again.` : `${summary} of ${run.days.length}.`),
+    run.note,
+  ].filter(Boolean).join(" ");
+}
+
+Object.entries(rangeEls).forEach(([key, el]) => {
+  el.addEventListener("change", () => {
+    rangeState.range[key] = el.value;
+    saveRange();
+    if (key === "from" || key === "to") renderRangeDays();
+  });
+});
+
+fillRangeBtn.addEventListener("click", async () => {
+  const problem = (text) => {
+    rangeStatusEl.className = "status bad";
+    rangeStatusEl.textContent = text;
+  };
+  const errors = saveRange();
+  if (errors.length) return problem(errors.join(" "));
+  if (!(await saveDtsConfig())) return problem(`Fix this first: ${dtsErrorsEl.textContent}`);
+  chrome.runtime.sendMessage({ action: "FILL_DTS_RANGE" }, (response) => {
+    if (chrome.runtime.lastError || !response?.ok) {
+      problem(runtimeErrorText() || DTS_ERROR_MESSAGES[response?.error] || "Couldn't start.");
+    }
+  });
+});
+
+stopRangeBtn.addEventListener("click", () => {
+  chrome.runtime.sendMessage({ action: "STOP_DTS_RANGE" });
+  stopRangeBtn.disabled = true;
+  stopRangeBtn.textContent = "Stopping after this day…";
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes.dtsRangeRun) return;
+  rangeState.run = changes.dtsRangeRun.newValue || null;
+  if (rangeState.run?.status !== "running") {
+    stopRangeBtn.disabled = false;
+    stopRangeBtn.textContent = "Stop after this day";
+  }
+  showRangeRun();
+});
+
+chrome.storage.local.get({ dtsRange: null, dtsRangeRun: null }, ({ dtsRange, dtsRangeRun }) => {
+  rangeState.range = dtsNormalizeRange(dtsRange);
+  rangeState.run = dtsRangeRun;
+  Object.entries(rangeEls).forEach(([key, el]) => {
+    el.value = rangeState.range[key];
+    if (el.type === "date") el.max = dtsTodayIso();
+  });
+  renderRangeDays();
+  setInterval(showRangeRun, 10000); // notices a run that died
+});
+
 // ---------- Tabs ----------
 
 (function setupTabs() {
   const tabs = Array.from(document.querySelectorAll(".tab"));
+  const hint = document.getElementById("loginHint");
+  let hasLogin = true;
+  let current = "panelOut";
   function show(panelId) {
+    current = panelId;
+    hint.hidden = hasLogin || panelId === "panelSettings";
     tabs.forEach((t) => t.setAttribute("aria-selected", String(t.dataset.panel === panelId)));
     document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === panelId));
     try { localStorage.setItem("lastTab", panelId); } catch (e) { /* storage unavailable */ }
@@ -583,6 +772,37 @@ chrome.storage.local.get({ dtsConfig: null, dtsLastRun: null }, ({ dtsConfig, dt
     const last = localStorage.getItem("lastTab");
     if (last && document.getElementById(last)) show(last);
   } catch (e) { /* storage unavailable */ }
+
+  const checkLogin = () =>
+    chrome.storage.local.get("credentials", ({ credentials }) => {
+      hasLogin = Boolean(credentials?.userId && credentials?.password);
+      show(current);
+    });
+  checkLogin();
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.credentials) checkLogin();
+  });
+  hint.addEventListener("click", () => {
+    show("panelSettings");
+    document.getElementById("loginCard").open = true;
+    document.getElementById("userId").focus();
+  });
+})();
+
+// ---------- One day / several days ----------
+
+(function setupFillViews() {
+  const panel = document.getElementById("panelDts");
+  const segments = Array.from(panel.querySelectorAll(".segment"));
+  function show(view) {
+    segments.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === view)));
+    panel.querySelectorAll("[data-view]:not(.segment)").forEach((el) => el.classList.toggle("hide", el.dataset.view !== view));
+    try { localStorage.setItem("fillView", view); } catch (e) { /* storage unavailable */ }
+  }
+  segments.forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
+  let last = null;
+  try { last = localStorage.getItem("fillView"); } catch (e) { /* storage unavailable */ }
+  show(last === "range" ? "range" : "one");
 })();
 
 // ---------- Notifications toggle ----------

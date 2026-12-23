@@ -179,3 +179,146 @@ function dtsValidate(cfg) {
   errors.push(...dtsResolveRows(dtsEffectiveRows(cfg), null, cfg.maxHours).errors);
   return errors;
 }
+
+// =====================================================================
+// Filling a range of days
+//   range = {
+//     from, to: "YYYY-MM-DD",
+//     oldMethod: "auto" | "direct" | "draft",
+//     stdIn, stdOut: "HH:MM",            // used when the form shows no in/out-time
+//     days: { "YYYY-MM-DD": { on: bool, mode: "auto"|"wfh"|"office", comments: ["", ...] } }
+//   }
+//   comments[i] belongs to time row i; blank = that row's own comment.
+// =====================================================================
+
+const DTS_RANGE_MAX_DAYS = 62;
+const DTS_MIN_BLOCK_MINUTES = 15; // don't create a leftover row shorter than this
+const DTS_BREAK_MINUTES = 30;
+
+function dtsIsoDate(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function dtsTodayIso() {
+  return dtsIsoDate(new Date());
+}
+
+function dtsNormalizeRange(saved) {
+  const r = { from: "", to: "", oldMethod: "auto", stdIn: "09:30", stdOut: "18:00", ...(saved || {}) };
+  r.days = { ...(saved?.days || {}) };
+  return r;
+}
+
+// All dates from..to inclusive, oldest first ([] if invalid; stops just past the maximum).
+function dtsRangeDates(from, to) {
+  const out = [];
+  if (!dtsDateLabel(from) || !dtsDateLabel(to)) return out;
+  const d = new Date(from + "T12:00:00");
+  while (dtsIsoDate(d) <= to && out.length <= DTS_RANGE_MAX_DAYS) {
+    out.push(dtsIsoDate(d));
+    d.setDate(d.getDate() + 1);
+  }
+  return out;
+}
+
+function dtsIsWeekend(iso) {
+  return [0, 6].includes(new Date(iso + "T12:00:00").getDay());
+}
+
+// Settings for one day, with defaults (weekends start unticked).
+function dtsDaySettings(range, iso) {
+  const d = range.days[iso] || {};
+  return { on: d.on ?? !dtsIsWeekend(iso), mode: d.mode || "auto", comments: d.comments || [] };
+}
+
+function dtsSelectedDates(range) {
+  return dtsRangeDates(range.from, range.to).filter((iso) => dtsDaySettings(range, iso).on);
+}
+
+function dtsValidateRange(range) {
+  const errors = [];
+  if (!range.from || !range.to) return ["Pick a From and a To date."];
+  if (range.from > range.to) return ["The From date is after the To date."];
+  if (range.to > dtsTodayIso()) errors.push("The range can't go past today.");
+  if (dtsRangeDates(range.from, range.to).length > DTS_RANGE_MAX_DAYS) {
+    errors.push(`The range can't be longer than ${DTS_RANGE_MAX_DAYS} days.`);
+  } else if (!dtsSelectedDates(range).length) {
+    errors.push("Tick at least one day.");
+  }
+  const a = dtsToMin(range.stdIn);
+  const b = dtsToMin(range.stdOut);
+  if (a === null || b === null || b <= a) errors.push("Standard in-time must be before standard out-time.");
+  return errors;
+}
+
+// Splits in..out into rows of at most maxHours, with a break after the first one.
+function dtsBuildBlocks(inMin, outMin, maxHours) {
+  const max = Math.round((Number(maxHours) || 4) * 60);
+  const rows = [];
+  let at = inMin;
+  while (outMin - at >= DTS_MIN_BLOCK_MINUTES || (!rows.length && outMin > at)) {
+    const end = Math.min(at + max, outMin);
+    rows.push({ fromMin: at, toMin: end });
+    at = rows.length === 1 ? end + DTS_BREAK_MINUTES : end;
+  }
+  return rows;
+}
+
+// Decides WFH/office for a day and works out its rows. Always ends up with usable rows:
+//   in/out-time on the form -> office; neither -> WFH (or standard office when filled via a draft,
+//   because the form never shows in/out-times there).
+//   sys = { inMin, outMin, viaDraft }
+function dtsPlanDay(cfg, range, iso, sys) {
+  const day = dtsDaySettings(range, iso);
+  const notes = [];
+  const stdIn = dtsToMin(range.stdIn);
+  const stdOut = dtsToMin(range.stdOut);
+  const hasIn = Number.isFinite(sys.inMin);
+  const hasOut = Number.isFinite(sys.outMin);
+  const kind = day.mode !== "auto" ? day.mode : hasIn || hasOut || sys.viaDraft ? "office" : "wfh";
+  const usable = (res) => res.errors.length === 0 && res.rows.every((r) => r.toMin !== null && r.toMin < 1440);
+
+  let rows = null;
+  if (kind === "wfh") {
+    if (cfg.mode !== "office") {
+      const res = dtsResolveRows(dtsEffectiveRows(cfg), null, cfg.maxHours);
+      if (usable(res)) rows = res.rows;
+    }
+    if (!rows) {
+      rows = dtsBuildBlocks(stdIn, stdOut, cfg.maxHours);
+      notes.push("used the standard times");
+    }
+  } else {
+    const length = stdOut - stdIn;
+    let inMin = hasIn ? sys.inMin : hasOut ? Math.max(0, sys.outMin - length) : stdIn;
+    let outMin = hasOut ? sys.outMin : Math.min(1439, inMin + length);
+    if (!hasIn && !hasOut) notes.push("no in/out-time, used the standard ones");
+    else if (!hasIn) notes.push(`no in-time, assumed ${dtsFromMin(inMin)}`);
+    else if (!hasOut) notes.push(`no out-time, assumed ${dtsFromMin(outMin)}`);
+    if (outMin <= inMin) {
+      outMin = Math.min(1439, inMin + length);
+      notes.push(`out-time wasn't after in-time, assumed ${dtsFromMin(outMin)}`);
+    }
+    if (cfg.mode === "office") {
+      const res = dtsResolveRows(cfg.rows, { inMin, outMin }, cfg.maxHours);
+      if (usable(res)) rows = res.rows;
+      else notes.push("your time rows didn't fit this day, split it automatically");
+    }
+    if (!rows) rows = dtsBuildBlocks(inMin, outMin, cfg.maxHours);
+  }
+
+  return {
+    kind,
+    notes,
+    rows: rows.map((r, i) => {
+      // more rows than configured -> the extra ones follow the last configured row
+      const src = Math.min(i, cfg.rows.length - 1);
+      return {
+        fromMin: r.fromMin,
+        toMin: r.toMin,
+        comment: (day.comments[src] || "").trim() || cfg.rows[src].comment || "",
+        profile: dtsProfileFor(cfg, cfg.rows[src]),
+      };
+    }),
+  };
+}
