@@ -216,6 +216,8 @@ Days that already have a draft are skipped. Unless you chose **Press Submit for 
 |---|---|
 | "Save your User Id and Password first" | Add them under **Settings → HRIS login**. |
 | First **Get Details** after loading does nothing | Click it once more. The first run can wake the extension up. |
+| "HRIS doesn't seem to have signed you in" | Check the User Id and Password in **Settings**, then sign in to HRIS by hand once in the same browser. It may be asking for something, such as a new password. |
+| "The HRIS link wasn't found on the homepage" | Sign in by hand and check that the menu has an **HRIS** link. If it does, open an issue with the `no link. Page after login` line from the service worker log. |
 | "Couldn't find the login form / IT Services link" | HRIS may have changed its page. Open an issue with a screenshot. |
 | "No punch found for today yet" | You haven't punched in yet, or HRIS hasn't updated. |
 | DTS error about a missing in-time/out-time | You used *System in-time/out-time* but the form has none for that date. Use a custom time. |

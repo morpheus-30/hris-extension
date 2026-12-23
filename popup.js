@@ -126,7 +126,14 @@ const ERROR_MESSAGES = {
   missing_credentials: "Add your HRIS login in Settings first.",
   login_form_not_found: "Couldn't find the login form — the homepage may have changed.",
   no_punch_found: "No punch found for today yet.",
+  login_failed: "HRIS doesn't seem to have signed you in. Check the User Id and Password in Settings, and that you can sign in by hand.",
+  hris_link_not_found: "Signed in, but the HRIS link wasn't found on the homepage.",
 };
+
+// Adds what the site itself said about a refused login
+function loginDetail(res) {
+  return res?.error === "login_failed" && res.detail ? ` The site said: "${res.detail}"` : "";
+}
 
 function updateDisplay() {
   if (!currentRecord) {
@@ -172,6 +179,13 @@ chrome.storage.sync.get(
   }
 );
 
+function showResultError(text) {
+  const span = document.createElement("span"); // as text: it may quote the website
+  span.className = "error";
+  span.textContent = text;
+  resultDiv.replaceChildren(span);
+}
+
 getDetailsBtn.addEventListener("click", () => {
   getDetailsBtn.disabled = true;
   getDetailsBtn.textContent = "Fetching…";
@@ -182,12 +196,11 @@ getDetailsBtn.addEventListener("click", () => {
     getDetailsBtn.textContent = "Get Details";
 
     if (chrome.runtime.lastError) {
-      resultDiv.innerHTML = `<span class="error">${chrome.runtime.lastError.message}</span>`;
+      showResultError(runtimeErrorText());
       return;
     }
     if (!response?.ok) {
-      const msg = ERROR_MESSAGES[response?.error] || response?.error || "Something went wrong.";
-      resultDiv.innerHTML = `<span class="error">${msg}</span>`;
+      showResultError((ERROR_MESSAGES[response?.error] || response?.error || "Something went wrong.") + loginDetail(response));
       return;
     }
 
@@ -224,6 +237,7 @@ const dtsResultEl = document.getElementById("dtsResult");
 const fillDtsBtn = document.getElementById("fillDtsBtn");
 
 const DTS_ERROR_MESSAGES = {
+  login_failed: ERROR_MESSAGES.login_failed,
   missing_credentials: "Add your HRIS login in Settings first.",
   login_form_not_found: "Couldn't find the login form — the homepage may have changed.",
   it_services_link_not_found: "Couldn't find the IT Services link on the HRIS homepage.",
@@ -510,7 +524,7 @@ function showDtsRun(run) {
       : `${time} — ${done}. Review and save in the DTS tab.`;
   } else {
     dtsResultEl.style.color = "var(--bad)";
-    const msg = DTS_ERROR_MESSAGES[run.error] || run.detail || run.error || "Something went wrong.";
+    const msg = (DTS_ERROR_MESSAGES[run.error] || run.detail || run.error || "Something went wrong.") + loginDetail(run);
     dtsResultEl.textContent = `${time} — ${msg}`;
   }
 }
