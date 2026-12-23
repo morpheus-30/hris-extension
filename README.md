@@ -105,7 +105,7 @@ So it's one click away:
 You only do this once.
 
 1. Click the extension icon.
-2. On the **Out time** tab, open **Settings**.
+2. Open the **Settings** tab.
 3. Enter your HRIS **User Id** and **Password** under **HRIS login** and click **Save**.
 
 🔒 Your login is stored **only in your browser's local extension storage**. It isn't in this repo, isn't
@@ -123,7 +123,7 @@ encrypted, so don't use the extension on a shared computer profile.
 3. You also get a **desktop notification** with the result, so it still shows if the popup closed.
 4. Took a short leave? Press **+** under **Short leave** and the out time moves earlier.
 
-**Settings** (Out time → Settings):
+**Settings → Out time:**
 
 | Setting | What it does |
 |---|---|
@@ -137,18 +137,18 @@ On the HRIS attendance calendar itself you'll also see a small **Est. Out** badg
 
 ## 📝 Using DTS filling
 
-Open the **DTS** tab. Every section can be collapsed, and the popup remembers what you closed.
+Open the **Fill DTS** tab and pick **One day** or **Several / old days**. Everything saves as you type.
+Things you rarely change are in the **Settings** tab.
 
-### Config
+| Where | Setting | Meaning |
+|---|---|---|
+| Fill DTS | **Date** | Leave blank for today. |
+| Fill DTS | **After adding the rows** | **Leave them for me to review** (default), or **Press Submit for me**. |
+| Settings → DTS options | **Max hours per row** | No single row can be longer than this (default 4). |
+| Settings → DTS options | **Standard in/out-time** | Used for several / old days when HRIS shows no times. |
+| Settings → DTS options | **Old days** | Whether old days go through today's draft. |
 
-| Setting | Meaning |
-|---|---|
-| **Mode** | **Work from home** — rows use plain custom times. **Office** — rows can start at your system in-time or out-time, follow the previous row, or have a set length. |
-| **Date** | Leave blank for today, or pick a day to back-fill. |
-| **Max hours / row** | No single row can be longer than this (default 4). |
-| **After adding the rows** | **Review only** (default), or **Auto-click Submit** if the form has a Submit button. |
-
-### Profiles
+### Profiles (Settings → DTS profiles)
 
 A **profile** is a saved set of dropdown choices: Project, Module, Type of activity, Activity code & desc, and Status
 (*Work In progress* or *Completed*). Text is matched by "contains", ignoring case.
@@ -159,7 +159,7 @@ A **profile** is a saved set of dropdown choices: Project, Module, Type of activ
 
 ### Time rows
 
-Each row has a **From**, a **To**, a **Profile** and a **Comment**.
+Choose **Work from home** or **Office** at the top of the card. Each row has a **From**, a **To**, a **Profile** and a **Comment**.
 
 - In **Work from home** mode, From and To are plain times.
 - In **Office** mode each side also has a dropdown:
@@ -177,15 +177,14 @@ Each row has a **From**, a **To**, a **Profile** and a **Comment**.
 
 ### Run it
 
-1. Click **Save** (optional — **Fill DTS** also saves).
-2. Click **Fill DTS** and leave the browser open for about a minute.
-3. The extension logs in, opens **IT Services → DTS**, sets the date, adds each row, and **leaves the DTS tab open and focused**.
-4. A notification tells you how many entries were added.
-5. **Check the entries** in the DTS tab, then submit as you normally would. By default the extension never presses Submit for you.
+1. Click **Fill DTS** and leave the browser open.
+2. The extension logs in, opens **IT Services → DTS**, sets the date, adds each row, and **leaves the DTS tab open and focused**.
+3. A notification tells you how many entries were added.
+4. **Check the entries** in the DTS tab, then submit as you normally would. By default the extension never presses Submit for you.
 
-### Fill a range / old days
+### Several / old days
 
-Use this card on the **DTS** tab to fill several days in one go (up to 62). For a single old day, set From and To to the same date.
+Use **Fill DTS → Several / old days** to fill several days in one go (up to 62). For a single old day, set From and To to the same date.
 
 1. Pick **From** and **To**. Every day gets its own card; weekends start unticked. **Untick leaves and holidays**, because they look the same as WFH.
 2. Type the messages for each day, one per time row. **Copy these messages to all days** repeats them. A blank message uses the comment from **Time rows**.
@@ -207,7 +206,7 @@ in-time to out-time span is split automatically into rows of at most *Max hours 
 entry for today, opens it from **Draft DTS**, deletes the entry, sets the old date and adds your rows.
 If you already have your own draft for today, it is left alone and the old day is reported as failed; submit that draft first.
 
-Days that already have a draft are skipped. With **Review only**, check the filled days in **Draft DTS** and submit them yourself.
+Days that already have a draft are skipped. Unless you chose **Press Submit for me**, check the filled days in **Draft DTS** and submit them yourself.
 
 ---
 
@@ -215,13 +214,14 @@ Days that already have a draft are skipped. With **Review only**, check the fill
 
 | Problem | Try this |
 |---|---|
-| "Save your User Id and Password first" | Add them under **Out time → Settings → HRIS login**. |
+| "Save your User Id and Password first" | Add them under **Settings → HRIS login**. |
 | First **Get Details** after loading does nothing | Click it once more. The first run can wake the extension up. |
 | "Couldn't find the login form / IT Services link" | HRIS may have changed its page. Open an issue with a screenshot. |
 | "No punch found for today yet" | You haven't punched in yet, or HRIS hasn't updated. |
 | DTS error about a missing in-time/out-time | You used *System in-time/out-time* but the form has none for that date. Use a custom time. |
 | "No … option found for Project/Module…" | Fix the **profile** text so it matches an option in the dropdown. |
 | Range stopped, "DTS placeholder" may be left | Open **Draft DTS**, delete that entry for today, then run the range again. |
+| "The extension was updated. Press reload" | Click ⟳ on the extension's card, then try again. |
 | Nothing happens after an update | Reload the extension (⟳ on its card) and reopen the popup. |
 
 Want to see what it's doing? On the extensions page click **service worker** under *Inspect views*
@@ -234,7 +234,7 @@ and watch the `[GetDetails]` logs.
 ```
 manifest.json     extension definition (Manifest V3)
 background.js     the automation: login, navigate, scrape, fill the DTS form
-popup.html/js     the popup UI (Out time + DTS tabs)
+popup.html/js     the popup UI (Out time, Fill DTS and Settings tabs)
 dts-page.js       helpers for the DTS pages, used when filling a range
 dts-net.js        lets the fill continue as soon as the site has answered
 dts-common.js     shared DTS config, validation and time maths

@@ -123,7 +123,7 @@ const getDetailsBtn = document.getElementById("getDetailsBtn");
 const resultDiv = document.getElementById("result");
 
 const ERROR_MESSAGES = {
-  missing_credentials: "Save your User Id and Password above first.",
+  missing_credentials: "Add your HRIS login in Settings first.",
   login_form_not_found: "Couldn't find the login form — the homepage may have changed.",
   no_punch_found: "No punch found for today yet.",
 };
@@ -224,11 +224,19 @@ const dtsResultEl = document.getElementById("dtsResult");
 const fillDtsBtn = document.getElementById("fillDtsBtn");
 
 const DTS_ERROR_MESSAGES = {
-  missing_credentials: "Save your User Id and Password above first.",
+  missing_credentials: "Add your HRIS login in Settings first.",
   login_form_not_found: "Couldn't find the login form — the homepage may have changed.",
   it_services_link_not_found: "Couldn't find the IT Services link on the HRIS homepage.",
   busy: "Another DTS fill is still running.",
 };
+
+// The popup is always read fresh from disk, but the background part only updates on a reload.
+function runtimeErrorText() {
+  const text = chrome.runtime.lastError?.message;
+  return /port closed|receiving end/i.test(text || "")
+    ? "The extension was updated. Press ⟳ reload on its card in the browser's extensions page, then try again."
+    : text;
+}
 
 const DTS_FROM_OPTIONS = [
   ["time", "Custom time"],
@@ -298,7 +306,8 @@ function refreshDtsValidation() {
     dur.classList.toggle("bad", known && (d <= 0 || d > Math.round((cfg.maxHours || 0) * 60)));
   });
   const errors = dtsValidate(cfg);
-  dtsErrorsEl.textContent = errors.join(" ");
+  document.querySelectorAll(".dtsErrors").forEach((el) => (el.textContent = errors.join(" ")));
+  if (!errors.length) chrome.storage.local.set({ dtsConfig: cfg }); // saved as you type, once valid
   refreshRangeRows(cfg.rows);
   return { cfg, errors };
 }
@@ -527,14 +536,8 @@ document.getElementById("dtsAddRow").addEventListener("click", () => {
   refreshDtsValidation();
 });
 
-document.getElementById("dtsSave").addEventListener("click", async () => {
-  const ok = await saveDtsConfig();
-  dtsResultEl.style.color = ok ? "var(--good)" : "var(--bad)";
-  dtsResultEl.textContent = ok ? "Config saved." : "Fix the errors above first.";
-  if (ok) setTimeout(() => (dtsResultEl.textContent = ""), 1500);
-});
-
 document.getElementById("dtsReset").addEventListener("click", () => {
+  if (!confirm("Reset your time rows, profiles and max hours to the defaults?")) return;
   renderDtsConfig(dtsNormalizeConfig(null));
   chrome.storage.local.remove("dtsConfig");
 });
@@ -557,7 +560,7 @@ fillDtsBtn.addEventListener("click", async () => {
     fillDtsBtn.textContent = "Fill DTS";
     if (chrome.runtime.lastError) {
       dtsResultEl.style.color = "var(--bad)";
-      dtsResultEl.textContent = chrome.runtime.lastError.message;
+      dtsResultEl.textContent = runtimeErrorText();
       return;
     }
     showDtsRun({ ...response, at: new Date().toISOString() });
@@ -642,7 +645,10 @@ function renderRangeDays() {
     const messages = templates.map((text, i) => {
       const input = dtsInput("text", "msg", day.comments[i], { placeholder: text || `Message for row ${i + 1}` });
       input.setAttribute("aria-label", `Message for row ${i + 1}`);
-      input.addEventListener("input", () => changeDay(iso, { comments: messages.map((m) => m.value) }));
+      input.addEventListener("input", () => {
+        changeDay(iso, { comments: messages.map((m) => m.value) });
+        showCopy();
+      });
       el.append(input);
       return input;
     });
@@ -656,6 +662,8 @@ function renderRangeDays() {
       saveRange();
       renderRangeDays();
     });
+    const showCopy = () => (copy.hidden = !messages.some((m) => m.value.trim()));
+    showCopy();
     const outcome = document.createElement("div");
     outcome.className = "outcome";
     el.append(copy, outcome);
@@ -713,7 +721,7 @@ fillRangeBtn.addEventListener("click", async () => {
   if (!(await saveDtsConfig())) return problem(`Fix this first: ${dtsErrorsEl.textContent}`);
   chrome.runtime.sendMessage({ action: "FILL_DTS_RANGE" }, (response) => {
     if (chrome.runtime.lastError || !response?.ok) {
-      problem(chrome.runtime.lastError?.message || DTS_ERROR_MESSAGES[response?.error] || "Couldn't start.");
+      problem(runtimeErrorText() || DTS_ERROR_MESSAGES[response?.error] || "Couldn't start.");
     }
   });
 });
@@ -749,7 +757,12 @@ chrome.storage.local.get({ dtsRange: null, dtsRangeRun: null }, ({ dtsRange, dts
 
 (function setupTabs() {
   const tabs = Array.from(document.querySelectorAll(".tab"));
+  const hint = document.getElementById("loginHint");
+  let hasLogin = true;
+  let current = "panelOut";
   function show(panelId) {
+    current = panelId;
+    hint.hidden = hasLogin || panelId === "panelSettings";
     tabs.forEach((t) => t.setAttribute("aria-selected", String(t.dataset.panel === panelId)));
     document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === panelId));
     try { localStorage.setItem("lastTab", panelId); } catch (e) { /* storage unavailable */ }
@@ -759,6 +772,37 @@ chrome.storage.local.get({ dtsRange: null, dtsRangeRun: null }, ({ dtsRange, dts
     const last = localStorage.getItem("lastTab");
     if (last && document.getElementById(last)) show(last);
   } catch (e) { /* storage unavailable */ }
+
+  const checkLogin = () =>
+    chrome.storage.local.get("credentials", ({ credentials }) => {
+      hasLogin = Boolean(credentials?.userId && credentials?.password);
+      show(current);
+    });
+  checkLogin();
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.credentials) checkLogin();
+  });
+  hint.addEventListener("click", () => {
+    show("panelSettings");
+    document.getElementById("loginCard").open = true;
+    document.getElementById("userId").focus();
+  });
+})();
+
+// ---------- One day / several days ----------
+
+(function setupFillViews() {
+  const panel = document.getElementById("panelDts");
+  const segments = Array.from(panel.querySelectorAll(".segment"));
+  function show(view) {
+    segments.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === view)));
+    panel.querySelectorAll("[data-view]:not(.segment)").forEach((el) => el.classList.toggle("hide", el.dataset.view !== view));
+    try { localStorage.setItem("fillView", view); } catch (e) { /* storage unavailable */ }
+  }
+  segments.forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
+  let last = null;
+  try { last = localStorage.getItem("fillView"); } catch (e) { /* storage unavailable */ }
+  show(last === "range" ? "range" : "one");
 })();
 
 // ---------- Notifications toggle ----------
