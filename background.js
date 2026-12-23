@@ -203,10 +203,24 @@ async function signInAndOpen(credentials, target, tabs) {
     if (answer && !answer.ok) return { ok: false, error: "login_form_not_found" };
 
     // Step 2: wait for the page that comes *after* the login, and for its menu
+    // The page a login lands on doesn't always have the menu, while a fresh homepage does.
+    // So if the link is missing, load the homepage again: once normally, once past the cache.
+    // Always with a new request, never by sending the login a second time.
     const start = Date.now();
     let found = false;
     let refusedSince = null;
-    while (Date.now() - start < 30000) {
+    let settledSince = null; // finished loading, still no link
+    let freshLoads = 0;
+    const loadFresh = async () => {
+      freshLoads++;
+      log(`signInAndOpen: no link yet, loading the homepage again (${freshLoads}). Page was:`, seen);
+      if (freshLoads === 1) await chrome.tabs.update(tabs.home, { url: HOMEPAGE_URL });
+      else await chrome.tabs.reload(tabs.home, { bypassCache: true });
+      await pause(500);
+      await waitForTabComplete(tabs.home).catch(() => {});
+      refusedSince = settledSince = null;
+    };
+    while (Date.now() - start < 45000) {
       await pause(300);
       const now = await runHomepageStep(tabs.home, target, false);
       if (!now) continue;
@@ -220,9 +234,19 @@ async function signInAndOpen(credentials, target, tabs) {
       // Signed-out page after the reload: give up early, but leave time for a second redirect
       if (now.ready && !now.old && now.signedOut) {
         refusedSince = refusedSince ?? Date.now();
-        if (Date.now() - refusedSince > (now.complaint ? 1500 : 8000)) break;
+        const refusedFor = Date.now() - refusedSince;
+        if (now.complaint ? refusedFor > 1500 : freshLoads && refusedFor > 4000) break;
       } else {
         refusedSince = null;
+      }
+
+      // Never while something is still loading: that could cut off the login itself
+      const loading = (await chrome.tabs.get(tabs.home)).status !== "complete";
+      settledSince = now.ready && !loading ? settledSince ?? Date.now() : null;
+      const patience = now.old ? 8000 : freshLoads ? 10000 : 4000;
+      if (settledSince && Date.now() - settledSince > patience) {
+        if (freshLoads === 2) break;
+        await loadFresh();
       }
     }
     if (!found) {
