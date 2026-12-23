@@ -26,18 +26,27 @@ const DEFAULT_REQUIRED_MINUTES = 8 * 60 + 30;
 const TAB_TIMEOUT_MS = 20000;
 
 function log(...args) {
-  console.log("[GetDetails]", ...args);
+  // Objects as text, so that a copied log still shows what's in them
+  console.log("[GetDetails]", ...args.map((a) => (a && typeof a === "object" ? JSON.stringify(a) : a)));
 }
 
 // ---- Notifications (so you still see the result if the popup closed) ----
 const NOTIFY_ERRORS = {
   missing_credentials: "Save your User Id and Password in the popup first.",
   login_form_not_found: "Couldn't find the login form — the homepage may have changed.",
-  hris_link_not_found: "Couldn't find the HRIS link after login.",
+  login_failed: "HRIS doesn't seem to have signed you in. Check the User Id and Password in Settings, and that you can sign in by hand.",
+  hris_link_not_found: "Signed in, but the HRIS link wasn't found on the homepage.",
   it_services_link_not_found: "Couldn't find the IT Services link on the HRIS homepage.",
   no_punch_found: "No punch found for today yet.",
   busy: "Another DTS fill is still running.",
 };
+
+// Adds what the site itself said, if anything
+function errorText(res) {
+  const text = NOTIFY_ERRORS[res?.error];
+  if (!text) return res?.detail || res?.error || "Something went wrong.";
+  return res.error === "login_failed" && res.detail ? `${text} The site said: "${res.detail}"` : text;
+}
 
 async function notify(title, message) {
   try {
@@ -55,7 +64,7 @@ function notifyGetDetails(res) {
     if (r.alreadyOut) notify("Already clocked out", `Out at ${r.outTimeText} (in at ${minutesToTime(r.inTime)}).`);
     else notify(`Out time: ${r.estimateText}`, `In at ${minutesToTime(r.inTime)}. You can leave at ${r.estimateText}.`);
   } else {
-    notify("Couldn't get your out time", NOTIFY_ERRORS[res?.error] || res?.error || "Something went wrong.");
+    notify("Couldn't get your out time", errorText(res));
   }
 }
 
@@ -63,7 +72,7 @@ function notifyDts(res) {
   if (res?.ok) {
     notify("DTS filled", `Added ${res.added} entr${res.added === 1 ? "y" : "ies"}${res.submitted ? ` and clicked "${res.submitted}"` : ". Review it in the DTS tab"}.`);
   } else {
-    notify("DTS fill failed", NOTIFY_ERRORS[res?.error] || res?.detail || res?.error || "Something went wrong.");
+    notify("DTS fill failed", errorText(res));
   }
 }
 
@@ -112,30 +121,148 @@ function waitForTabComplete(tabId, timeoutMs = TAB_TIMEOUT_MS) {
   });
 }
 
-// Waits for a *new* tab whose URL matches hrisyna, by diffing tab lists —
-// more reliable than openerTabId, which can point to whatever tab was
-// focused rather than the tab that actually ran the click.
-async function waitForNewHrisTab(timeoutMs = TAB_TIMEOUT_MS) {
-  const before = await chrome.tabs.query({});
-  const beforeIds = new Set(before.map((t) => t.id));
-  log("waitForNewHrisTab: snapshot before click has", beforeIds.size, "tabs");
+// ---- Injected into the homepage tab: what's on it, and (with click) press the wanted link ----
+// target: "hris" or "it". Must be self-contained.
+// The click is a real .click(), so the link's own onclick="UpdateCookieValue(this)" runs and
+// target="_blank" opens a tab whose response sets hrisyna's own session cookie.
+function homepageStep(target, click) {
+  const text = (el) => (el.textContent || "").replace(/\s+/g, " ").trim();
+  const visible = (el) => Boolean(el && el.getClientRects().length);
+  const links = Array.from(document.querySelectorAll("a[href]"));
+  const finders =
+    target === "hris"
+      ? [
+          (a) => a.getAttribute("href").includes("/hris/") && /hris/i.test(text(a)),
+          (a) => /\/hris(\/|$|\?)/i.test(a.href) && /hris/i.test(text(a)),
+          (a) => a.hostname === "hrisyna.yamaha-motor.in" && /^hris\b/i.test(text(a)),
+        ]
+      : [(a) => /it service/i.test(text(a))];
+  let link = null;
+  for (const f of finders) link = link || links.find(f) || null;
+
+  if (click) {
+    if (!link) return { ok: false };
+    link.click();
+    return { ok: true, href: link.href };
+  }
+
+  const field = document.querySelector("#UserName");
+  const signIn = document.querySelector("#openlogin");
+  // A short message such as "Invalid User Id or Password"
+  const complaint = Array.from(document.querySelectorAll("span, div, p, label, li, font, td"))
+    .filter((el) => !el.children.length && visible(el))
+    .map(text)
+    .find((t) => t.length < 160 && /(invalid|incorrect|wrong|fail|not successful|locked|disabled|expired).*|not match/i.test(t) && /user|login|log in|sign|password|account|credential/i.test(t));
+  return {
+    ready: document.readyState === "complete",
+    old: document.documentElement.dataset.dtsLogin === "1", // still the page the login was sent from
+    link: Boolean(link),
+    signedOut: visible(field) || visible(signIn),
+    form: Boolean(field), // may be tucked away in a collapsed menu on small screens
+    complaint: complaint || "",
+    // for the log only: no query strings, they may hold session tokens
+    title: document.title,
+    page: location.origin + location.pathname,
+    links: links.map((a) => `${text(a).slice(0, 30)} -> ${a.href.split(/[?#]/)[0].slice(0, 90)}`).filter((l) => !/ -> javascript:/i.test(l)).slice(0, 40),
+  };
+}
+
+// Runs homepageStep; null while the page is reloading (or stuck behind a pop-up).
+async function runHomepageStep(tabId, target, click) {
+  const run = chrome.scripting
+    .executeScript({ target: { tabId }, func: homepageStep, args: [target, click], injectImmediately: !click })
+    .then(([r]) => r?.result ?? null)
+    .catch((e) => {
+      log("homepageStep:", e?.message || e);
+      return null;
+    });
+  return Promise.race([run, new Promise((r) => setTimeout(() => r(null), 4000))]);
+}
+
+// Opens the homepage in a hidden tab, signs in if needed, and opens the "hris" or "it" link.
+// Records tabs.home for cleanup. Returns { ok, tabId } or { ok: false, error, detail }.
+async function signInAndOpen(credentials, target, tabs) {
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const notFound = target === "hris" ? "hris_link_not_found" : "it_services_link_not_found";
+  tabs.home = (await chrome.tabs.create({ url: HOMEPAGE_URL, active: false })).id;
+  await waitForTabComplete(tabs.home);
+
+  // Step 1: sign in, unless a session from earlier is still active
+  let seen = await runHomepageStep(tabs.home, target, false);
+  log("signInAndOpen: homepage", seen);
+  if (!(seen?.link && !seen.signedOut)) {
+    const answer = await chrome.scripting
+      .executeScript({ target: { tabId: tabs.home }, func: performLogin, args: [credentials.userId, credentials.password] })
+      .then(([r]) => r?.result ?? null)
+      .catch((e) => {
+        if (!/frame .*removed/i.test(e?.message || "")) throw e;
+        return null; // the login reloaded the page before the script could answer
+      });
+    log("signInAndOpen: login sent =", answer);
+    // Submitted only once, whatever happens next: repeating a wrong password can lock the account.
+    if (answer && !answer.ok) return { ok: false, error: "login_form_not_found" };
+
+    // Step 2: wait for the page that comes *after* the login, and for its menu
+    const start = Date.now();
+    let found = false;
+    let refusedSince = null;
+    while (Date.now() - start < 30000) {
+      await pause(300);
+      const now = await runHomepageStep(tabs.home, target, false);
+      if (!now) continue;
+      seen = now;
+      const waited = Date.now() - start;
+      // A login that doesn't reload the page leaves the old one in place, signed in
+      if (now.link && (now.old ? !now.signedOut && waited > 3000 : now.ready || waited > 10000)) {
+        found = true;
+        break;
+      }
+      // Signed-out page after the reload: give up early, but leave time for a second redirect
+      if (now.ready && !now.old && now.signedOut) {
+        refusedSince = refusedSince ?? Date.now();
+        if (Date.now() - refusedSince > (now.complaint ? 1500 : 8000)) break;
+      } else {
+        refusedSince = null;
+      }
+    }
+    if (!found) {
+      log("signInAndOpen: no link. Page after login:", seen);
+      if (!seen || seen.old || seen.signedOut || seen.form) return { ok: false, error: "login_failed", detail: seen?.complaint || "" };
+      return { ok: false, error: notFound };
+    }
+  }
+
+  // Step 3: press the link and find the tab it opens
+  const before = new Set((await chrome.tabs.query({})).map((t) => t.id));
+  const isHris = (t) => /^https:\/\/hrisyna\.yamaha-motor\.in\//i.test(t.url || "");
+  let pressed = null;
+  for (let attempt = 1; attempt <= 3 && !pressed?.ok; attempt++) {
+    if (attempt > 1) await pause(700);
+    pressed = await runHomepageStep(tabs.home, target, true);
+    log(`signInAndOpen: link press ${attempt} =`, pressed?.ok ?? null);
+    // The page can go away before it answers, even though the press worked
+    if (!pressed && (await chrome.tabs.query({})).some((t) => (!before.has(t.id) && t.openerTabId === tabs.home) || (t.id === tabs.home && isHris(t)))) pressed = { ok: true };
+  }
+  if (!pressed?.ok) return { ok: false, error: notFound };
 
   const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    await new Promise((r) => setTimeout(r, 200));
-    const after = await chrome.tabs.query({});
-    const candidate = after.find(
-      (t) => !beforeIds.has(t.id) && t.url && t.url.includes("hrisyna.yamaha-motor.in")
-    );
-    if (candidate) {
-      log("waitForNewHrisTab: found new tab", candidate.id, candidate.url);
-      return candidate.id;
+  let openedByUs = false;
+  while (Date.now() - start < 30000) {
+    const all = await chrome.tabs.query({});
+    const tab = all.find((t) => !before.has(t.id) && isHris(t)) || all.find((t) => t.id === tabs.home && isHris(t));
+    if (tab) {
+      if (tab.id === tabs.home) tabs.home = undefined; // opened in the same tab: it's the HRIS tab now
+      log("signInAndOpen: HRIS tab", tab.id);
+      return { ok: true, tabId: tab.id };
     }
-    // Also catch tabs still on about:blank/loading before the URL resolves
-    const pending = after.find((t) => !beforeIds.has(t.id));
-    if (pending) {
-      log("waitForNewHrisTab: new tab detected, waiting for its URL to resolve:", pending.id, pending.url);
+    // No tab at all: a pop-up blocker stopped it. The link's onclick has run, so open its address.
+    const pending = all.some((t) => !before.has(t.id) && (t.openerTabId === tabs.home || isHris({ url: t.pendingUrl })));
+    if (!pending && !openedByUs && Date.now() - start > 4000 && isHris({ url: pressed.href })) {
+      log("signInAndOpen: no tab opened, opening the link's address");
+      openedByUs = true;
+      await chrome.tabs.create({ url: pressed.href, active: false });
     }
+    await pause(200);
   }
   throw new Error("Timed out waiting for the HRIS tab to open.");
 }
@@ -163,6 +290,7 @@ function performLogin(userId, password) {
         userField.dispatchEvent(new Event("change", { bubbles: true }));
         passField.dispatchEvent(new Event("change", { bubbles: true }));
         console.log("[GetDetails][page] performLogin: fields found, submitting");
+        document.documentElement.dataset.dtsLogin = "1"; // tells this page from the one after it
         loginBtn.click();
         resolve({ ok: true });
         return;
@@ -177,41 +305,6 @@ function performLogin(userId, password) {
     }
 
     tryFill();
-  });
-}
-
-// ---- Injected into the homepage tab, right after login succeeds ----
-// Real native click on the "HRIS" dropdown link — lets onclick="UpdateCookieValue(this)"
-// run exactly as the page author wired it, AND lets target="_blank" open a real new tab
-// that navigates to hrisyna, whose own response sets the JSESSIONID cookie for that domain.
-// Polls briefly because the dropdown link can render slightly after page "complete".
-function clickHrisDropdownLink() {
-  return new Promise((resolve) => {
-    const start = Date.now();
-    const timeoutMs = 5000;
-
-    function tryFind() {
-      console.log("[GetDetails][page] clickHrisDropdownLink: searching for link");
-      const link = Array.from(document.querySelectorAll("a[href*='/hris/']")).find(
-        (a) => a.textContent.trim().toUpperCase().includes("HRIS")
-      );
-
-      if (link) {
-        console.log("[GetDetails][page] clickHrisDropdownLink: found link, href =", link.href);
-        link.click(); // native anchor activation, not a synthetic MouseEvent
-        resolve({ ok: true, href: link.href });
-        return;
-      }
-
-      if (Date.now() - start < timeoutMs) {
-        setTimeout(tryFind, 200);
-      } else {
-        console.log("[GetDetails][page] clickHrisDropdownLink: link NOT found after retries");
-        resolve({ ok: false, reason: "hris_link_not_found" });
-      }
-    }
-
-    tryFind();
   });
 }
 
@@ -314,63 +407,12 @@ async function runGetDetails() {
     return { ok: false, error: "missing_credentials" };
   }
 
-  let tab;
+  const tabs = {};
   let hrisTabId;
   try {
-    log("runGetDetails: opening homepage tab", HOMEPAGE_URL);
-    tab = await chrome.tabs.create({ url: HOMEPAGE_URL, active: false });
-    log("runGetDetails: homepage tab created, id =", tab.id);
-    await waitForTabComplete(tab.id);
-
-    log("runGetDetails: injecting performLogin");
-    const [loginRun] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: performLogin,
-      args: [credentials.userId, credentials.password],
-    });
-    log("runGetDetails: performLogin result =", loginRun?.result);
-
-    if (!loginRun?.result?.ok) {
-      return { ok: false, error: "login_form_not_found" };
-    }
-
-    // Login is a full-page postback — wait for the reload it triggers
-    await waitForTabComplete(tab.id);
-    log("runGetDetails: post-login reload complete");
-
-    // Click the real "HRIS" dropdown link. This lets UpdateCookieValue(this) run
-    // as the page intends AND opens hrisyna in a new tab via target="_blank",
-    // so hrisyna's own response sets its JSESSIONID cookie the normal way.
-    // Click the real "HRIS" dropdown link. This lets UpdateCookieValue(this) run
-    // as the page intends AND opens hrisyna in a new tab via target="_blank",
-    // so hrisyna's own response sets its JSESSIONID cookie the normal way.
-    //
-    // On a cold service-worker start (first run after idle), this injection can
-    // occasionally return null instead of our resolved object — retry once.
-    let clickRun;
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      const newTabPromise = waitForNewHrisTab();
-
-      log(`runGetDetails: injecting clickHrisDropdownLink (attempt ${attempt})`);
-      [clickRun] = await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        func: clickHrisDropdownLink,
-      });
-      log("runGetDetails: clickHrisDropdownLink result =", clickRun?.result);
-
-      if (clickRun?.result?.ok) {
-        hrisTabId = await newTabPromise;
-        break;
-      }
-
-      if (attempt === 2) {
-        return { ok: false, error: "hris_link_not_found", detail: clickRun?.result };
-      }
-
-      log("runGetDetails: click attempt failed, retrying shortly");
-      await new Promise((r) => setTimeout(r, 500));
-    }
-
+    const opened = await signInAndOpen(credentials, "hris", tabs);
+    if (!opened.ok) return opened;
+    hrisTabId = opened.tabId;
     log("runGetDetails: new HRIS tab id =", hrisTabId);
 
     try {
@@ -423,8 +465,8 @@ async function runGetDetails() {
     log("runGetDetails: ERROR", e?.message || e);
     return { ok: false, error: e?.message || String(e) };
   } finally {
-    log("runGetDetails: cleaning up tabs", { tabId: tab?.id, hrisTabId });
-    if (tab?.id) chrome.tabs.remove(tab.id).catch(() => { });
+    log("runGetDetails: cleaning up tabs", { home: tabs.home, hrisTabId });
+    if (tabs.home) chrome.tabs.remove(tabs.home).catch(() => { });
     if (hrisTabId) chrome.tabs.remove(hrisTabId).catch(() => { });
   }
 }
@@ -442,27 +484,6 @@ async function runGetDetails() {
 // =====================================================================
 
 const DTS_LINK_SELECTOR = "a[href*='changeModule?moduleCd=901']";
-
-// ---- Injected into the homepage tab ----
-function clickHomepageLinkByText(needle) {
-  return new Promise((resolve) => {
-    const start = Date.now();
-    function tryFind() {
-      const link = Array.from(document.querySelectorAll("a")).find((a) =>
-        a.textContent.trim().toUpperCase().includes(needle)
-      );
-      if (link) {
-        link.click();
-        resolve({ ok: true, href: link.href });
-      } else if (Date.now() - start < 5000) {
-        setTimeout(tryFind, 200);
-      } else {
-        resolve({ ok: false, reason: "link_not_found" });
-      }
-    }
-    tryFind();
-  });
-}
 
 // ---- Injected into the IT Services tab ----
 function clickDtsLink(selector) {
@@ -731,42 +752,10 @@ async function findDtsTab(candidateIds, beforeIds, timeoutMs = 20000) {
 // Logs in and opens the DTS form in a focused tab. `tabs` collects the tab ids as they
 // open ({ home, it, dts }) so the caller can clean up even after a failure.
 async function openDtsForm(credentials, tabs) {
-  tabs.home = (await chrome.tabs.create({ url: HOMEPAGE_URL, active: false })).id;
-  await waitForTabComplete(tabs.home);
-
-  // Logging in reloads the page, which can remove the script's frame before it answers
-  const frameGone = (value) => (e) => {
-    if (!/frame .*removed/i.test(e?.message || "")) throw e;
-    log("openDtsForm: page reloaded mid-step");
-    return [{ result: value }];
-  };
-  const [loginRun] = await chrome.scripting.executeScript({
-    target: { tabId: tabs.home },
-    func: performLogin,
-    args: [credentials.userId, credentials.password],
-  }).catch(frameGone({ ok: true }));
-  if (!loginRun?.result?.ok) return { ok: false, error: "login_form_not_found" };
-  await waitForTabComplete(tabs.home);
-
   // Step 1: "IT Services" link -> new hrisyna tab
-  for (let attempt = 1; attempt <= 3 && !tabs.it; attempt++) {
-    const newTabPromise = waitForNewHrisTab();
-    newTabPromise.catch(() => {});
-    const [click] = await chrome.scripting.executeScript({
-      target: { tabId: tabs.home },
-      func: clickHomepageLinkByText,
-      args: ["IT SERVICE"],
-    }).catch(frameGone({ ok: false }));
-    log("openDtsForm: IT Services click =", click?.result);
-    if (click?.result?.ok) {
-      tabs.it = await newTabPromise;
-    } else if (attempt === 3) {
-      return { ok: false, error: "it_services_link_not_found" };
-    } else {
-      await new Promise((r) => setTimeout(r, 500));
-      await waitForTabComplete(tabs.home);
-    }
-  }
+  const opened = await signInAndOpen(credentials, "it", tabs);
+  if (!opened.ok) return opened;
+  tabs.it = opened.tabId;
   await chrome.tabs.update(tabs.it, { active: false }).catch(() => {});
   await waitForTabComplete(tabs.it);
 
@@ -1141,7 +1130,7 @@ async function runFillRange() {
     if (!credentials?.userId || !credentials?.password) throw new Error(NOTIFY_ERRORS.missing_credentials);
 
     const opened = await openDtsForm(credentials, tabs);
-    if (!opened.ok) throw new Error(NOTIFY_ERRORS[opened.error] || opened.error);
+    if (!opened.ok) throw new Error(errorText(opened));
     run.tabId = tabs.dts;
     run.formUrl = (await chrome.tabs.get(run.tabId)).url;
 
@@ -1191,13 +1180,22 @@ async function runFillRange() {
   );
 }
 
+let detailsRun = null; // a second click joins the fetch in progress instead of logging in twice
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.action === "GET_DETAILS") {
     log("onMessage: GET_DETAILS received");
-    runGetDetails()
+    detailsRun =
+      detailsRun ||
+      runGetDetails()
+        .then((result) => {
+          notifyGetDetails(result);
+          return result;
+        })
+        .finally(() => (detailsRun = null));
+    detailsRun
       .then((result) => {
         log("onMessage: sending response", result);
-        notifyGetDetails(result);
         sendResponse(result);
       })
       .catch((e) => {
